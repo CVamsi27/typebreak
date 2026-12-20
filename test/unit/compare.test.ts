@@ -489,3 +489,311 @@ describe('declaration dependency and export regressions', () => {
     expect(res.changes.map(c => c.code)).toEqual(expect.arrayContaining(['enum/member-removed', 'class/became-abstract']));
   });
 });
+
+describe('wave 2 hardening regressions', () => {
+  it('ignores redundant trailing export {} when other module syntax is present', () => {
+    const { baseDir, candDir } = makePkgPair(
+      { 'dist/index.d.ts': 'export declare function ping(x: string): string;\n' },
+      { 'dist/index.d.ts': 'export declare function ping(x: string): string;\nexport {};\n' },
+    );
+    const res = checkPackages(baseDir, candDir, baseDir, candDir);
+    expect(res.recommendedBump).toBe('none');
+    expect(res.changes).toEqual([]);
+    expect(res.warnings).toEqual([]);
+  });
+
+  it('compares CommonJS export = packages', () => {
+    const same = runDiff(
+      'declare const colors: { red: (s: string) => string };\nexport = colors;\n',
+      'declare const colors: { red: (s: string) => string };\nexport = colors;\n',
+    );
+    expect(same.stats.exportsCompared).toBe(1);
+    expect(same.recommendedBump).toBe('none');
+    expect(same.changes).toEqual([]);
+
+    const breaking = runDiff(
+      'declare const colors: { red: (s: string) => string; blue: (s: string) => string };\nexport = colors;\n',
+      'declare const colors: { red: (s: string) => string };\nexport = colors;\n',
+    );
+    expect(breaking.stats.exportsCompared).toBe(1);
+    expect(breaking.recommendedBump).toBe('major');
+    expect(breaking.changes.some((c) => c.severity === 'major' && c.symbol === 'export=')).toBe(true);
+    expect(breaking.changes[0]?.proof).toContain('require(');
+  });
+
+  it('skips unchanged sibling exports, still catches transitive helper breaks, and groups missing-external warnings', () => {
+    const helperPair = makePkgPair(
+      {
+        'dist/index.d.ts': [
+          'import type { Helper } from "./helper.js";',
+          'export declare function stable(a: string): string;',
+          'export declare function usesHelper(h: Helper): void;',
+        ].join('\n'),
+        'dist/helper.d.ts': 'export interface Helper { id: string; }\n',
+      },
+      {
+        'dist/index.d.ts': [
+          'import type { Helper } from "./helper.js";',
+          'export declare function stable(a: string): string;',
+          'export declare function usesHelper(h: Helper): void;',
+        ].join('\n'),
+        'dist/helper.d.ts': 'export interface Helper { id: number; }\n',
+      },
+    );
+    const unchangedAndChanged = checkPackages(helperPair.baseDir, helperPair.candDir, 'b', 'c');
+    expect(unchangedAndChanged.recommendedBump).toBe('major');
+    expect(unchangedAndChanged.changes.map((c) => c.symbol)).toEqual(['usesHelper']);
+
+    const unchangedMissingExt = runDiff(
+      [
+        'import { FC } from "missing-react-pkg";',
+        'export declare const IconA: FC;',
+        'export declare const changed: string;',
+      ].join('\n'),
+      [
+        'import { FC } from "missing-react-pkg";',
+        'export declare const IconA: FC;',
+        'export declare const changed: number;',
+      ].join('\n'),
+    );
+    expect(unchangedMissingExt.recommendedBump).toBe('major');
+    expect(unchangedMissingExt.changes.map((c) => c.symbol)).toEqual(['changed']);
+    expect(unchangedMissingExt.warnings).toEqual([]);
+
+    const manyMissing = Array.from({ length: 8 }, (_, i) => `export declare const icon${i}: FC;`).join('\n');
+    const manyChanged = Array.from({ length: 8 }, (_, i) => `export declare const icon${i}: FC; // v2\nexport declare const tag${i}: string;`).join('\n');
+    const groupedWarn = runDiff(
+      `import { FC } from "missing-react-pkg";\n${manyMissing.replace(/icon(\d+): FC;/g, 'icon$1: FC & { v: 1 };')}`,
+      `import { FC } from "missing-react-pkg";\n${manyChanged.replace(/icon(\d+): FC;/g, 'icon$1: FC & { v: 2 };')}`,
+    );
+    expect(groupedWarn.warnings.some((w) => w.includes('Skipped 8 value comparison(s)'))).toBe(true);
+    expect(groupedWarn.warnings.some((w) => w.includes('missing-react-pkg'))).toBe(true);
+  });
+
+  it('avoids false positives on unchanged ambient generic conditional types when another export changes', () => {
+    const mk = (extra: string) => `
+declare module 'sample-lib' {
+  export type IsUnknown<T> = unknown extends T ? (keyof T extends never ? true : false) : false;
+  export type AddThis<T, U> = { [K in keyof T]: T[K] extends (...a: infer A) => infer R ? IsUnknown<T[K]> extends true ? (this: U, ...a: A) => R : T[K] : T[K] };
+  export declare const version: ${extra};
+}
+`;
+    const res = runDiff(mk('1'), mk('2'));
+    expect(res.recommendedBump).toBe('major');
+    expect(res.changes.filter((c) => c.severity === 'major').map((c) => c.symbol)).toEqual(['version']);
+  });
+
+  it('handles cross-file 3-interface cyclic generic SCC including heritage clauses', () => {
+    const makeFiles = (opts: { dropBase?: boolean; dropMethod?: boolean; addMethod?: boolean; breakSig?: boolean }) => ({
+      'dist/index.d.ts': 'export * from "./a.js";\nexport * from "./b.js";\nexport * from "./c.js";\nexport * from "./base.js";\n',
+      'dist/base.d.ts': 'export interface BaseRoot<T> { root(): T; }\n',
+      'dist/a.d.ts': `import type { BaseRoot } from "./base.js";\nimport type { NodeB } from "./b.js";\nexport interface NodeA<T> ${opts.dropBase ? '' : 'extends BaseRoot<T>'} {\n  ${opts.dropMethod ? '' : `next(${opts.breakSig ? 'x: number' : 'x: string'}): NodeB<T>;`}\n  ${opts.addMethod ? 'extra(): void;' : ''}\n}\n`,
+      'dist/b.d.ts': 'import type { NodeC } from "./c.js";\nexport interface NodeB<T> { next(): NodeC<T>; }\n',
+      'dist/c.d.ts': 'import type { NodeA } from "./a.js";\nexport interface NodeC<T> { back(): NodeA<T>; }\n',
+    });
+
+    const unchanged = makePkgPair(makeFiles({}), makeFiles({}));
+    expect(checkPackages(unchanged.baseDir, unchanged.candDir, 'b', 'c').recommendedBump).toBe('none');
+
+    const dropBase = makePkgPair(makeFiles({}), makeFiles({ dropBase: true }));
+    expect(checkPackages(dropBase.baseDir, dropBase.candDir, 'b', 'c').recommendedBump).toBe('major');
+
+    const dropMethod = makePkgPair(makeFiles({}), makeFiles({ dropMethod: true }));
+    const dropRes = checkPackages(dropMethod.baseDir, dropMethod.candDir, 'b', 'c');
+    expect(dropRes.recommendedBump).toBe('major');
+    expect(dropRes.changes.some((c) => c.symbol === 'NodeA.next')).toBe(true);
+
+    const breakSig = makePkgPair(makeFiles({}), makeFiles({ breakSig: true }));
+    const sigRes = checkPackages(breakSig.baseDir, breakSig.candDir, 'b', 'c');
+    expect(sigRes.recommendedBump).toBe('major');
+    expect(sigRes.changes.some((c) => c.symbol === 'NodeA.next')).toBe(true);
+  });
+
+  it('handles polymorphic recursive mapped type alias without OOM', () => {
+    const mk = (optSig: string) => `
+export type Chainable<P, Omitted extends string = never> = P & Omit<{
+  optional(${optSig}): Chainable<P, Omitted | 'optional'>;
+  select(): Chainable<P, Omitted | 'select'>;
+  and(): Chainable<P, Omitted | 'and'>;
+}, Omitted>;
+export declare function start<P>(x: P): Chainable<P>;
+`;
+    const same = runDiff(mk(''), mk(''));
+    expect(same.recommendedBump).toBe('none');
+    expect(same.changes).toEqual([]);
+
+    const breaking = runDiff(mk(''), mk('requiredFlag: boolean'));
+    expect(breaking.recommendedBump).toBe('major');
+    expect(breaking.changes.some((c) => c.severity === 'major' && c.symbol === 'Chainable')).toBe(true);
+  });
+
+  it('chunks diagnoseBatch past 40 queries and still catches late generic breaking changes', () => {
+    const makeBundle = (lateType: string) => {
+      const items = Array.from(
+        { length: 50 },
+        (_, i) => `export type Gen${i}<T> = { value: T; tag: ${i === 49 ? lateType : '"ok"'}; };`,
+      );
+      items.push('export declare const extra: 1;');
+      return items.join('\n');
+    };
+    const res = runDiff(makeBundle('"old"'), makeBundle('"new"'));
+    expect(res.recommendedBump).toBe('major');
+    expect(res.changes.some((c) => c.severity === 'major' && c.symbol === 'Gen49')).toBe(true);
+  });
+
+  it('compares original un-normalized classes, unique symbols, and enums accurately when sibling exports change', () => {
+    const mk = (opts: { vis?: string; constEnum?: boolean; sibling: string; symType?: string }) => `
+export declare const BRAND: unique symbol;
+export type Branded = { readonly [BRAND]: ${opts.symType ?? 'true'} };
+export declare class Vault {
+  ${opts.vis ?? 'private'} secret: string;
+  public open(): string;
+}
+export declare ${opts.constEnum ? 'const enum' : 'enum'} Mode { A = 1, B = 2 }
+export declare const sibling: ${opts.sibling};
+`;
+    const onlySibling = runDiff(mk({ sibling: '1' }), mk({ sibling: '2' }));
+    expect(onlySibling.changes.map((c) => c.symbol)).toEqual(['sibling']);
+
+    const visChanged = runDiff(mk({ vis: 'public', sibling: '1' }), mk({ vis: 'private', sibling: '2' }));
+    expect(visChanged.changes.some((c) => c.severity === 'major' && c.symbol === 'Vault')).toBe(true);
+
+    const enumFlip = runDiff(mk({ constEnum: false, sibling: '1' }), mk({ constEnum: true, sibling: '2' }));
+    expect(enumFlip.changes.some((c) => c.code === 'enum/const-changed' && c.symbol === 'Mode')).toBe(true);
+  });
+
+  it('stubs 1-class cyclic builder SCCs (>=5 members) and polymorphic self-recursive builders (>=10 members)', () => {
+    const cyclicBuilder = (dropMethod: boolean) => `
+export type JoinHelperA<DB, T> = QueryBuilder<DB, T>;
+export type JoinHelperB<DB, T> = JoinHelperA<DB, T | "x">;
+export declare class QueryBuilder<DB, T> {
+  m1(x: JoinHelperA<DB, T>): QueryBuilder<DB, T>;
+  m2(x: JoinHelperB<DB, T>): QueryBuilder<DB, T>;
+  m3(): T;
+  m4(): DB;
+  ${dropMethod ? '' : 'm5(): string;'}
+}
+`;
+    expect(runDiff(cyclicBuilder(false), cyclicBuilder(false)).recommendedBump).toBe('none');
+    const cbBreak = runDiff(cyclicBuilder(false), cyclicBuilder(true));
+    expect(cbBreak.recommendedBump).toBe('major');
+    expect(cbBreak.changes.some((c) => c.symbol === 'QueryBuilder.m5')).toBe(true);
+
+    const selfRecBuilder = (dropMethod: boolean) => `
+export declare class SelfBuilder<A, B> {
+  s1(x: A): SelfBuilder<A, B | 1>;
+  s2(x: B): SelfBuilder<A | string, B>;
+  s3(): SelfBuilder<A, B>;
+  s4(): SelfBuilder<A, B>;
+  s5(): SelfBuilder<A, B>;
+  s6(): SelfBuilder<A, B>;
+  s7(): SelfBuilder<A, B>;
+  s8(): SelfBuilder<A, B>;
+  s9(): SelfBuilder<A, B>;
+  ${dropMethod ? '' : 's10(): boolean;'}
+}
+`;
+    expect(runDiff(selfRecBuilder(false), selfRecBuilder(false)).recommendedBump).toBe('none');
+    const srBreak = runDiff(selfRecBuilder(false), selfRecBuilder(true));
+    expect(srBreak.recommendedBump).toBe('major');
+    expect(srBreak.changes.some((c) => c.symbol === 'SelfBuilder.s10')).toBe(true);
+  });
+
+  it('skips unchanged exports referencing typeof obj.prop (PropertySignature) and catches prop type changes', () => {
+    const mk = (propType: string, sibling: string) => ({
+      'dist/index.d.ts': [
+        'import type { KwType } from "./kw.js";',
+        'export declare function useKw(x: KwType): void;',
+        `export declare const sibling: ${sibling};`,
+      ].join('\n'),
+      'dist/kw.d.ts': [
+        `export interface Holder { kw: ${propType}; }`,
+        'declare const holder: Holder;',
+        'export type KwType = typeof holder.kw;',
+      ].join('\n'),
+    });
+    const onlySibling = makePkgPair(mk('{ a: string }', '1'), mk('{ a: string }', '2'));
+    const onlyRes = checkPackages(onlySibling.baseDir, onlySibling.candDir, 'b', 'c');
+    expect(onlyRes.changes.map((c) => c.symbol)).toEqual(['sibling']);
+
+    const propChanged = makePkgPair(mk('{ a: string }', '1'), mk('{ a: number }', '1'));
+    const propRes = checkPackages(propChanged.baseDir, propChanged.candDir, 'b', 'c');
+    expect(propRes.recommendedBump).toBe('major');
+    expect(propRes.changes.some((c) => c.severity === 'major' && c.symbol === 'useKw')).toBe(true);
+  });
+
+  it('compares merged ValueModule namespaces without poisoning unchanged exports and catches namespace breaks', () => {
+    const mk = (tagType: string, sibling: string) => ({
+      'dist/index.d.ts': [
+        'import { State } from "./state.js";',
+        'export type { State };',
+        'export declare function readState(s: State): State.Group;',
+        `export declare const sibling: ${sibling};`,
+      ].join('\n'),
+      'dist/state.d.ts': [
+        'export interface State extends State.Group { id: string; }',
+        'export declare namespace State {',
+        `  export const tag: ${tagType};`,
+        '  export interface Group { x: number; }',
+        '}',
+      ].join('\n'),
+    });
+
+    const onlySibling = makePkgPair(mk('string', '1'), mk('string', '2'));
+    const onlyRes = checkPackages(onlySibling.baseDir, onlySibling.candDir, 'b', 'c');
+    expect(onlyRes.changes.map((c) => c.symbol)).toEqual(['sibling']);
+
+    const tagChanged = makePkgPair(mk('string', '1'), mk('number', '1'));
+    const tagRes = checkPackages(tagChanged.baseDir, tagChanged.candDir, 'b', 'c');
+    expect(tagRes.recommendedBump).toBe('major');
+    expect(tagRes.changes.some((c) => c.severity === 'major' && c.symbol === 'State.tag')).toBe(true);
+  });
+
+  it('tracks export import entity aliases inside namespaces and catches referenced symbol breaks', () => {
+    const mk = (barType: string) => ({
+      'dist/index.d.ts': [
+        'import * as Other from "./other.js";',
+        'export declare namespace Foo {',
+        '  export import Bar = Other.Bar;',
+        '}',
+      ].join('\n'),
+      'dist/other.d.ts': `export declare const Bar: ${barType};\n`,
+    });
+
+    const same = makePkgPair(mk('string'), mk('string'));
+    expect(checkPackages(same.baseDir, same.candDir, 'b', 'c').recommendedBump).toBe('none');
+
+    const changed = makePkgPair(mk('string'), mk('number'));
+    const res = checkPackages(changed.baseDir, changed.candDir, 'b', 'c');
+    expect(res.recommendedBump).toBe('major');
+    expect(res.changes.some((c) => c.severity === 'major' && c.symbol === 'Foo.Bar')).toBe(true);
+  });
+
+  it('fans out deduplicated batch diagnostics to duplicate subpaths targeting the same file', () => {
+    const pkgJson = JSON.stringify({
+      name: 'sample-lib',
+      version: '1.0.0',
+      exports: {
+        '.': { types: './dist/index.d.ts' },
+        './alias': { types: './dist/index.d.ts' },
+      },
+    });
+    const { baseDir, candDir } = makePkgPair(
+      {
+        'package.json': pkgJson,
+        'dist/index.d.ts': 'export declare function greet(name: string): string;\n',
+      },
+      {
+        'package.json': pkgJson,
+        'dist/index.d.ts': 'export declare function greet(name: number): string;\n',
+      },
+    );
+    const res = checkPackages(baseDir, candDir, baseDir, candDir);
+    expect(res.recommendedBump).toBe('major');
+    const greetSubpaths = res.changes
+      .filter((c) => c.severity === 'major' && c.symbol === 'greet')
+      .map((c) => c.subpath)
+      .sort();
+    expect(greetSubpaths).toEqual(['.', './alias']);
+  });
+});

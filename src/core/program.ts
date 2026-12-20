@@ -5,11 +5,12 @@ import ts from 'typescript';
 import {
   canonicalizeDeclarationText,
   canonicalizeNodeText,
+  findProgramRecursiveGenericSccs,
   findRecursiveGenericClassSccNames,
   hashCanonical,
-  stubSccClassBodies,
+  stubSccDeclarations,
 } from './canonical.js';
-import { normalizeDeclarationSource } from './normalize.js';
+import { extractEnumMetadata, normalizeDeclarationSource, type EnumMetadata } from './normalize.js';
 
 export const BASELINE_ROOT = '/__typebreak_baseline__';
 export const CANDIDATE_ROOT = '/__typebreak_candidate__';
@@ -35,8 +36,11 @@ export interface DualProgram {
   hasIdenticalCanonicalTree(baseVirtualFile: string, candVirtualFile: string): boolean;
   hasAmbientModules(): boolean;
   getAmbientModuleSpec(virtualFile: string, moduleSpec: string): string | undefined;
+  getUnresolvedExternalModules(): string[];
   isDeclarationCanonicallyEqual(baseSym: ts.Symbol, candSym: ts.Symbol): boolean;
+  isSymbolTreeCanonicallyEqual(baseSym: ts.Symbol, candSym: ts.Symbol): boolean;
   getSccClassNames(virtualFile: string): Set<string>;
+  getStubbedNames(): { classOrIface: Set<string>; typeAlias: Set<string> };
   getStubbedProgram(): DualProgram | null;
   diagnoseAssignability(snippet: string): string[];
   diagnoseBatch(queries: DiagnosticQuery[]): DiagnoseBatchResult;
@@ -61,15 +65,23 @@ export interface DiagnosticQuery {
   argNames?: string[];
 }
 
+export interface StubEntry {
+  classOrIface: Set<string>;
+  typeAlias: Set<string>;
+}
+
 export interface CreateDualProgramOptions {
   baseRoot: string;
   candRoot: string;
   pkgName: string;
   baseFiles: string[];
   candFiles: string[];
-  /** Optional map of virtualFile -> cyclic SCC class names to replace with nominal stubs. */
-  sccStubs?: Map<string, Set<string>>;
+  /** Optional map of virtualFile -> cyclic SCC declarations to replace with nominal stubs. */
+  sccStubs?: Map<string, StubEntry>;
 }
+
+const MAX_BATCH_CHUNK_WEIGHT = 160;
+const MAX_SYM_EQUAL_PAIRS = 10000;
 
 export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
   const baseRoot = safeRealpath(opts.baseRoot);
@@ -80,7 +92,16 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
   const treeIdenticalCache = new Map<string, boolean>();
   const sccCache = new Map<string, Set<string>>();
   const virtualFileMap = new Map<string, string>();
+  const unresolvedExternals = new Set<string>();
   const sccStubs = opts.sccStubs;
+  const stubbedClassOrIfaceNames = new Set<string>();
+  const stubbedTypeAliasNames = new Set<string>();
+  if (sccStubs) {
+    for (const entry of sccStubs.values()) {
+      for (const n of entry.classOrIface) stubbedClassOrIfaceNames.add(n);
+      for (const n of entry.typeAlias) stubbedTypeAliasNames.add(n);
+    }
+  }
 
   const toVirtualBaseline = (relPath: string): string =>
     `${BASELINE_ROOT}/${relPath.split(path.sep).join('/').replace(/^\.\//, '')}`;
@@ -151,9 +172,9 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
           processed = rewriteAmbientModuleNames(posix, processed, ambientNamesCand, AMBIENT_CAND_PREFIX);
         }
       }
-      const stubSet = sccStubs?.get(posix);
-      if (stubSet && stubSet.size > 0) {
-        processed = stubSccClassBodies(posix, processed, stubSet);
+      const stubEntry = sccStubs?.get(posix);
+      if (stubEntry && (stubEntry.classOrIface.size > 0 || stubEntry.typeAlias.size > 0)) {
+        processed = stubSccDeclarations(posix, processed, stubEntry.classOrIface, stubEntry.typeAlias);
       }
       normalizedCache.set(posix, processed);
       return processed;
@@ -199,6 +220,7 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
     target: ts.ScriptTarget.ESNext,
     module: ts.ModuleKind.ESNext,
     moduleResolution: ts.ModuleResolutionKind.Bundler,
+    allowSyntheticDefaultImports: true,
     strict: true,
     skipLibCheck: true,
     noEmit: true,
@@ -294,6 +316,7 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
         return resolved;
       }
     }
+    unresolvedExternals.add(extractPackageRoot(specifier));
     return { resolvedModule: undefined };
   };
 
@@ -356,7 +379,7 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
         // aliasing it to baseline gives O(1) symbol identity and cuts memory/CPU dramatically.
         if ((spec.startsWith('./') || spec.startsWith('../')) && containingVirtualRoot && containingSideHost) {
           const resolved = resolveLocal(spec, posixContaining);
-          if (isCand && !sccStubs && !hasAnyAmbient && resolved.resolvedModule) {
+          if (isCand && !hasAnyAmbient && resolved.resolvedModule) {
             const candTarget = normalizePosix(resolved.resolvedModule.resolvedFileName);
             if (candTarget.startsWith(`${CANDIDATE_ROOT}/`)) {
               const rel = candTarget.slice(CANDIDATE_ROOT.length + 1);
@@ -435,6 +458,310 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
 
   const hasAmbientModules = (): boolean => hasAnyAmbient;
 
+  const getUnresolvedExternalModules = (): string[] => [...unresolvedExternals].sort();
+
+  const getStubbedNames = (): { classOrIface: Set<string>; typeAlias: Set<string> } => ({
+    classOrIface: stubbedClassOrIfaceNames,
+    typeAlias: stubbedTypeAliasNames,
+  });
+
+  const checker = currentProgram.getTypeChecker();
+  const symEqualCache = new Map<ts.Symbol, Map<ts.Symbol, boolean>>();
+  const symIds = new WeakMap<ts.Symbol, number>();
+  let nextSymId = 1;
+  const getSymId = (sym: ts.Symbol): number => {
+    let id = symIds.get(sym);
+    if (id === undefined) {
+      id = nextSymId++;
+      symIds.set(sym, id);
+    }
+    return id;
+  };
+  const importMapCache = new WeakMap<ts.SourceFile, Map<string, string>>();
+  const originalEnumMetaCache = new Map<string, Map<string, EnumMetadata>>();
+  const getOriginalEnumMeta = (virtualFile: string): Map<string, EnumMetadata> => {
+    const posix = normalizePosix(virtualFile);
+    const cached = originalEnumMetaCache.get(posix);
+    if (cached) return cached;
+    const raw = readOriginalText(posix);
+    const meta = raw && raw.includes('enum ') ? extractEnumMetadata(posix, raw) : new Map<string, EnumMetadata>();
+    originalEnumMetaCache.set(posix, meta);
+    return meta;
+  };
+  const originalDeclTextCache = new Map<string, Map<string, string[]>>();
+  const getOriginalDeclTexts = (virtualFile: string): Map<string, string[]> => {
+    const posix = normalizePosix(virtualFile);
+    const cached = originalDeclTextCache.get(posix);
+    if (cached) return cached;
+    const map = new Map<string, string[]>();
+    const raw = readOriginalText(posix);
+    if (raw) {
+      const parsed = ts.createSourceFile(posix, raw, ts.ScriptTarget.ESNext, true);
+      const addText = (name: string, node: ts.Node): void => {
+        const text = stripAmbientPrefixes(canonicalizeNodeText(node, parsed));
+        const list = map.get(name) ?? [];
+        list.push(text);
+        map.set(name, list);
+      };
+      const visit = (n: ts.Node): void => {
+        if (ts.isClassDeclaration(n) && n.name) {
+          addText(n.name.text, n);
+        } else if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
+          addText(n.name.text, n);
+        } else if (ts.isModuleDeclaration(n) && ts.isIdentifier(n.name)) {
+          addText(n.name.text, n);
+        } else if (ts.isInterfaceDeclaration(n)) {
+          addText(n.name.text, n);
+        } else if (ts.isTypeAliasDeclaration(n)) {
+          addText(n.name.text, n);
+        }
+        ts.forEachChild(n, visit);
+      };
+      visit(parsed);
+      for (const list of map.values()) list.sort();
+    }
+    originalDeclTextCache.set(posix, map);
+    return map;
+  };
+  let globalAugmentationsDiffer: boolean | undefined;
+  const hasGlobalAugmentationDiff = (): boolean => {
+    if (globalAugmentationsDiffer !== undefined) return globalAugmentationsDiffer;
+    const baseGlobals: string[] = [];
+    const candGlobals: string[] = [];
+    for (const sf of currentProgram.getSourceFiles()) {
+      const posix = normalizePosix(sf.fileName);
+      if (!isDeclarationFile(posix)) continue;
+      const isBase = posix.startsWith(`${BASELINE_ROOT}/`);
+      const isCand = posix.startsWith(`${CANDIDATE_ROOT}/`);
+      if (!isBase && !isCand) continue;
+      const raw = readOriginalText(posix);
+      if (!raw || !raw.includes('declare global')) continue;
+      const parsed = ts.createSourceFile(posix, raw, ts.ScriptTarget.ESNext, true);
+      for (const stmt of parsed.statements) {
+        if (
+          ts.isModuleDeclaration(stmt) &&
+          (stmt.flags & ts.NodeFlags.GlobalAugmentation || stmt.name.text === 'global')
+        ) {
+          const text = stripAmbientPrefixes(canonicalizeNodeText(stmt, parsed));
+          if (isBase) baseGlobals.push(text);
+          else candGlobals.push(text);
+        }
+      }
+    }
+    baseGlobals.sort();
+    candGlobals.sort();
+    globalAugmentationsDiffer =
+      baseGlobals.length !== candGlobals.length ||
+      baseGlobals.some((t, i) => t !== candGlobals[i]);
+    return globalAugmentationsDiffer;
+  };
+
+  const getCachedSymEq = (b: ts.Symbol, c: ts.Symbol): boolean | undefined =>
+    symEqualCache.get(b)?.get(c);
+  const setCachedSymEq = (b: ts.Symbol, c: ts.Symbol, val: boolean): void => {
+    let inner = symEqualCache.get(b);
+    if (!inner) {
+      inner = new Map<ts.Symbol, boolean>();
+      symEqualCache.set(b, inner);
+    }
+    inner.set(c, val);
+  };
+
+  const isSymbolTreeCanonicallyEqual = (baseSym: ts.Symbol, candSym: ts.Symbol): boolean => {
+    if (hasGlobalAugmentationDiff()) return false;
+    const visited = new Set<string>();
+    const visitedPairs: Array<[ts.Symbol, ts.Symbol]> = [];
+    const active = new Set<string>();
+    const activeStack: Array<[ts.Symbol, ts.Symbol]> = [];
+    let hitCap = false;
+
+    const markFailureChain = (b: ts.Symbol, c: ts.Symbol): void => {
+      setCachedSymEq(b, c, false);
+      for (const [ab, ac] of activeStack) {
+        setCachedSymEq(ab, ac, false);
+      }
+    };
+
+    const dfs = (bRaw: ts.Symbol, cRaw: ts.Symbol): boolean => {
+      const b = resolveAliasForEq(checker, bRaw);
+      const c = resolveAliasForEq(checker, cRaw);
+      if (b === c) return true;
+      const cached = getCachedSymEq(b, c);
+      if (cached !== undefined) return cached;
+
+      const key = `${getSymId(b)}:${getSymId(c)}`;
+      if (active.has(key) || visited.has(key)) return true;
+      if (visited.size >= MAX_SYM_EQUAL_PAIRS) {
+        hitCap = true;
+        return false;
+      }
+
+      if (b.flags !== c.flags) {
+        markFailureChain(b, c);
+        return false;
+      }
+
+      const bDecls = b.declarations;
+      const cDecls = c.declarations;
+      if (!bDecls || !cDecls || bDecls.length === 0 || bDecls.length !== cDecls.length) {
+        markFailureChain(b, c);
+        return false;
+      }
+
+      // Fast path when all declarations live in a single identical relative file tree without ambient rewriting.
+      if (!hasAnyAmbient && bDecls.length === 1 && cDecls.length === 1) {
+        const bf = normalizePosix(bDecls[0]!.getSourceFile().fileName);
+        const cf = normalizePosix(cDecls[0]!.getSourceFile().fileName);
+        if (bf.startsWith(`${BASELINE_ROOT}/`) && cf.startsWith(`${CANDIDATE_ROOT}/`)) {
+          const bRel = bf.slice(BASELINE_ROOT.length + 1);
+          const cRel = cf.slice(CANDIDATE_ROOT.length + 1);
+          if (bRel === cRel && hasIdenticalCanonicalTree(bf, cf)) {
+            setCachedSymEq(b, c, true);
+            return true;
+          }
+        }
+      }
+
+      const bCanonEntries: Array<{ decl: ts.Declaration; sf: ts.SourceFile; canon: string }> = [];
+      const cCanonEntries: Array<{ decl: ts.Declaration; sf: ts.SourceFile; canon: string }> = [];
+      for (let i = 0; i < bDecls.length; i++) {
+        const bd = bDecls[i]!;
+        const cd = cDecls[i]!;
+        const bSf = bd.getSourceFile();
+        const cSf = cd.getSourceFile();
+        const bFile = normalizePosix(bSf.fileName);
+        const cFile = normalizePosix(cSf.fileName);
+        if (!bFile.startsWith(`${BASELINE_ROOT}/`) || !cFile.startsWith(`${CANDIDATE_ROOT}/`)) {
+          markFailureChain(b, c);
+          return false;
+        }
+        if (!isSafeCanonicalDeclKind(bd) || !isSafeCanonicalDeclKind(cd)) {
+          markFailureChain(b, c);
+          return false;
+        }
+        // Verify un-normalized source metadata when normalization rewrote enums,
+        // private/protected/#private class members, namespaces, or unique symbols.
+        const bWasNormalized = readVirtualText(bFile) !== readOriginalText(bFile);
+        const cWasNormalized = readVirtualText(cFile) !== readOriginalText(cFile);
+        const sameOriginalFile =
+          bFile.slice(BASELINE_ROOT.length) === cFile.slice(CANDIDATE_ROOT.length) &&
+          b.getName() === c.getName() &&
+          hasIdenticalCanonicalFile(bFile, cFile);
+        if ((bWasNormalized || cWasNormalized) && !sameOriginalFile) {
+          const bEnum = getOriginalEnumMeta(bFile).get(b.getName());
+          const cEnum = getOriginalEnumMeta(cFile).get(c.getName());
+          if (bEnum || cEnum) {
+            if (!bEnum || !cEnum || !areEnumMetadataEqual(bEnum, cEnum)) {
+              markFailureChain(b, c);
+              return false;
+            }
+          }
+        }
+        const bCanon = stripAmbientPrefixes(canonicalizeNodeText(bd, bSf));
+        const cCanon = stripAmbientPrefixes(canonicalizeNodeText(cd, cSf));
+        if (
+          (bWasNormalized || cWasNormalized) &&
+          !sameOriginalFile &&
+          (ts.isClassDeclaration(bd) ||
+            ts.isClassDeclaration(cd) ||
+            ts.isModuleDeclaration(bd) ||
+            ts.isModuleDeclaration(cd) ||
+            bCanon.includes('__tb_unique_symbol__') ||
+            cCanon.includes('__tb_unique_symbol__'))
+        ) {
+          const bOrig = getOriginalDeclTexts(bFile).get(b.getName());
+          const cOrig = getOriginalDeclTexts(cFile).get(c.getName());
+          if (!bOrig || !cOrig || bOrig.length !== cOrig.length || bOrig.some((t, idx) => t !== cOrig[idx])) {
+            markFailureChain(b, c);
+            return false;
+          }
+        }
+        bCanonEntries.push({ decl: bd, sf: bSf, canon: bCanon });
+        cCanonEntries.push({ decl: cd, sf: cSf, canon: cCanon });
+      }
+
+      bCanonEntries.sort((x, y) => x.decl.kind - y.decl.kind || (x.canon < y.canon ? -1 : x.canon > y.canon ? 1 : 0));
+      cCanonEntries.sort((x, y) => x.decl.kind - y.decl.kind || (x.canon < y.canon ? -1 : x.canon > y.canon ? 1 : 0));
+      for (let i = 0; i < bCanonEntries.length; i++) {
+        if (
+          bCanonEntries[i]!.decl.kind !== cCanonEntries[i]!.decl.kind ||
+          bCanonEntries[i]!.canon !== cCanonEntries[i]!.canon
+        ) {
+          markFailureChain(b, c);
+          return false;
+        }
+      }
+
+      visited.add(key);
+      visitedPairs.push([b, c]);
+      active.add(key);
+      activeStack.push([b, c]);
+
+      let ok = true;
+      for (let i = 0; i < bCanonEntries.length && ok; i++) {
+        const bEntry = bCanonEntries[i]!;
+        const cEntry = cCanonEntries[i]!;
+        const bRefs = extractExternalRefs(bEntry.decl, bEntry.sf, checker, importMapCache);
+        const cRefs = extractExternalRefs(cEntry.decl, cEntry.sf, checker, importMapCache);
+        if (bRefs.untrackable || cRefs.untrackable || bRefs.refs.length !== cRefs.refs.length) {
+          markFailureChain(b, c);
+          ok = false;
+          break;
+        }
+        for (let r = 0; r < bRefs.refs.length; r++) {
+          const br = bRefs.refs[r]!;
+          const cr = cRefs.refs[r]!;
+          if (br.sym && cr.sym) {
+            if (br.sym === cr.sym) continue;
+            const brResolved = resolveAliasForEq(checker, br.sym);
+            const crResolved = resolveAliasForEq(checker, cr.sym);
+            if (brResolved === crResolved) continue;
+            const brFile = (brResolved.valueDeclaration ?? brResolved.declarations?.[0])?.getSourceFile().fileName;
+            const crFile = (crResolved.valueDeclaration ?? crResolved.declarations?.[0])?.getSourceFile().fileName;
+            if (
+              brFile &&
+              crFile &&
+              normalizePosix(brFile).startsWith(`${BASELINE_ROOT}/`) &&
+              normalizePosix(crFile).startsWith(`${CANDIDATE_ROOT}/`)
+            ) {
+              if (!dfs(brResolved, crResolved)) {
+                ok = false;
+                break;
+              }
+              continue;
+            }
+            markFailureChain(b, c);
+            ok = false;
+            break;
+          }
+          if (!br.sym && !cr.sym) {
+            if (br.unresolvedKey !== null && br.unresolvedKey === cr.unresolvedKey) {
+              continue;
+            }
+            markFailureChain(b, c);
+            ok = false;
+            break;
+          }
+          markFailureChain(b, c);
+          ok = false;
+          break;
+        }
+      }
+
+      activeStack.pop();
+      active.delete(key);
+      return ok;
+    };
+
+    const result = dfs(baseSym, candSym);
+    if (result && !hitCap) {
+      for (const [bp, cp] of visitedPairs) {
+        setCachedSymEq(bp, cp, true);
+      }
+    }
+    return result;
+  };
+
   const isDeclarationCanonicallyEqual = (baseSym: ts.Symbol, candSym: ts.Symbol): boolean => {
     const bDecl = baseSym.valueDeclaration ?? baseSym.declarations?.[0];
     const cDecl = candSym.valueDeclaration ?? candSym.declarations?.[0];
@@ -473,8 +800,8 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
   const getStubbedProgram = (): DualProgram | null => {
     if (sccStubs) return null;
     if (cachedStubbed !== undefined) return cachedStubbed;
-    const stubs = new Map<string, Set<string>>();
-    // Collect paired baseline/candidate SCC names across all loaded virtual files.
+    const baseEntries: Array<{ fileName: string; text: string }> = [];
+    const candEntries: Array<{ fileName: string; text: string }> = [];
     const byRel = new Map<string, { base?: string; cand?: string }>();
     for (const sf of currentProgram.getSourceFiles()) {
       const posix = normalizePosix(sf.fileName);
@@ -484,23 +811,50 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
         const entry = byRel.get(rel) ?? {};
         entry.base = posix;
         byRel.set(rel, entry);
+        const text = readVirtualText(posix);
+        if (text !== undefined) baseEntries.push({ fileName: posix, text });
       } else if (posix.startsWith(`${CANDIDATE_ROOT}/`)) {
         const rel = posix.slice(CANDIDATE_ROOT.length + 1);
         const entry = byRel.get(rel) ?? {};
         entry.cand = posix;
         byRel.set(rel, entry);
+        const text = readVirtualText(posix);
+        if (text !== undefined) candEntries.push({ fileName: posix, text });
       }
     }
-    for (const entry of byRel.values()) {
-      if (!entry.base && !entry.cand) continue;
-      const union = new Set<string>();
-      if (entry.base) for (const n of getSccClassNames(entry.base)) union.add(n);
-      if (entry.cand) for (const n of getSccClassNames(entry.cand)) union.add(n);
-      if (union.size >= 3) {
-        if (entry.base) stubs.set(entry.base, union);
-        if (entry.cand) stubs.set(entry.cand, union);
+
+    const baseSccs = findProgramRecursiveGenericSccs(baseEntries);
+    const candSccs = findProgramRecursiveGenericSccs(candEntries);
+    const stubs = new Map<string, StubEntry>();
+
+    const mergeIntoRel = (
+      rel: string,
+      ciSet: Set<string> | undefined,
+      taSet: Set<string> | undefined,
+      unionCi: Set<string>,
+      unionTa: Set<string>,
+    ): void => {
+      if (ciSet) for (const n of ciSet) unionCi.add(n);
+      if (taSet) for (const n of taSet) unionTa.add(n);
+      void rel;
+    };
+
+    for (const [rel, entry] of byRel) {
+      const unionCi = new Set<string>();
+      const unionTa = new Set<string>();
+      if (entry.base) {
+        mergeIntoRel(rel, baseSccs.classOrIfaceByFile.get(entry.base), baseSccs.typeAliasByFile.get(entry.base), unionCi, unionTa);
+      }
+      if (entry.cand) {
+        mergeIntoRel(rel, candSccs.classOrIfaceByFile.get(entry.cand), candSccs.typeAliasByFile.get(entry.cand), unionCi, unionTa);
+      }
+      if (unionCi.size > 0 || unionTa.size > 0) {
+        const val: StubEntry = { classOrIface: unionCi, typeAlias: unionTa };
+        if (entry.base) stubs.set(entry.base, val);
+        if (entry.cand) stubs.set(entry.cand, val);
       }
     }
+
     if (stubs.size === 0) {
       cachedStubbed = null;
       return null;
@@ -533,11 +887,11 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
   };
 
   /**
-   * Executes all assignability & generic body checks inside ONE single virtual
-   * source file and ONE incremental `ts.Program`, avoiding repeated program
-   * construction and OOM on large generic-heavy libraries like Zod.
+   * Executes assignability & generic body checks in bounded chunks of virtual
+   * source files (one incremental `ts.Program` per chunk) so temporary
+   * `TypeChecker` state can be GC'd between chunks on huge libraries.
    */
-  const diagnoseBatch = (queries: DiagnosticQuery[]): DiagnoseBatchResult => {
+  const runBatchChunk = (queries: DiagnosticQuery[]): DiagnoseBatchResult => {
     const diagnostics = new Map<string, string[]>();
     const skippedIds = new Set<string>();
     const depthLimitedIds = new Set<string>();
@@ -545,6 +899,7 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
 
     // Collect unique virtual file imports and assign stable aliases.
     const fileAlias = new Map<string, string>();
+    const defaultAlias = new Map<string, string>();
     const importLines: string[] = [];
     const getFileAlias = (virtualFile: string, ambientModuleSpec?: string): string => {
       const key = ambientModuleSpec ? `ambient:${ambientModuleSpec}` : virtualFile;
@@ -559,6 +914,19 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
       importLines.push(`import * as ${alias}_V from ${JSON.stringify(spec)};`);
       return alias;
     };
+    const getDefaultAlias = (virtualFile: string, ambientModuleSpec?: string): string => {
+      const key = ambientModuleSpec ? `ambient:${ambientModuleSpec}` : virtualFile;
+      const existing = defaultAlias.get(key);
+      if (existing) return existing;
+      const alias = `__TB_Def_${defaultAlias.size}`;
+      defaultAlias.set(key, alias);
+      const spec =
+        ambientModuleSpec ??
+        virtualFile.replace(/\.d\.mts$/, '.mjs').replace(/\.d\.cts$/, '.cjs').replace(/\.d\.ts$/, '');
+      importLines.push(`import type ${alias}_DT from ${JSON.stringify(spec)};`);
+      importLines.push(`import ${alias}_D from ${JSON.stringify(spec)};`);
+      return alias;
+    };
 
     const bodyLines: string[] = [];
     // Track exact 0-based line index inside bodyLines.
@@ -566,34 +934,40 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
 
     for (let i = 0; i < queries.length; i++) {
       const q = queries[i]!;
-      if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(q.exportName)) continue;
-      const bAlias = getFileAlias(q.baseFile, q.baseAmbientSpec);
-      const cAlias = getFileAlias(q.candFile, q.candAmbientSpec);
-      const prop = `.${q.exportName}`;
+      const isExportEquals = q.exportName === 'export=';
+      if (!isExportEquals && !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(q.exportName)) continue;
+      const bAlias = isExportEquals
+        ? getDefaultAlias(q.baseFile, q.baseAmbientSpec)
+        : getFileAlias(q.baseFile, q.baseAmbientSpec);
+      const cAlias = isExportEquals
+        ? getDefaultAlias(q.candFile, q.candAmbientSpec)
+        : getFileAlias(q.candFile, q.candAmbientSpec);
+      const prop = isExportEquals ? '' : `.${q.exportName}`;
       bodyLineToQueryId.set(bodyLines.length, q.id);
       diagnostics.set(q.id, []);
 
       if (q.kind === 'value') {
-        const bRef = `${bAlias}_V${prop}`;
-        const cRef = `${cAlias}_V${prop}`;
+        const bRef = isExportEquals ? `${bAlias}_D` : `${bAlias}_V${prop}`;
+        const cRef = isExportEquals ? `${cAlias}_D` : `${cAlias}_V${prop}`;
         bodyLines.push(
           q.direction === 'candToBase'
             ? `declare const __tb_c_${i}: typeof ${cRef}; const __tb_r_${i}: typeof ${bRef} = __tb_c_${i};`
             : `declare const __tb_b_${i}: typeof ${bRef}; const __tb_r_${i}: typeof ${cRef} = __tb_b_${i};`,
         );
       } else if (q.kind === 'type') {
-        const bRef = `${bAlias}_T${prop}`;
-        const cRef = `${cAlias}_T${prop}`;
+        const bRef = isExportEquals ? `${bAlias}_DT` : `${bAlias}_T${prop}`;
+        const cRef = isExportEquals ? `${cAlias}_DT` : `${cAlias}_T${prop}`;
         bodyLines.push(
           q.direction === 'candToBase'
             ? `const __tb_r_${i}: ${bRef} = null as unknown as ${cRef};`
             : `const __tb_r_${i}: ${cRef} = null as unknown as ${bRef};`,
         );
       } else {
-        const bRef = `${bAlias}_T${prop}`;
-        const cRef = `${cAlias}_T${prop}`;
+        const bRef = isExportEquals ? `${bAlias}_DT` : `${bAlias}_T${prop}`;
+        const cRef = isExportEquals ? `${cAlias}_DT` : `${cAlias}_T${prop}`;
+        const baseTypeAlias = isExportEquals ? `${bAlias}_DT` : `${bAlias}_T`;
         const header = (q.paramsHeader ?? [])
-          .map((p) => p.replaceAll(BASE_ALIAS_PLACEHOLDER, `${bAlias}_T`))
+          .map((p) => p.replaceAll(BASE_ALIAS_PLACEHOLDER, baseTypeAlias))
           .join(', ');
         const args = (q.argNames ?? []).join(', ');
         const tParams = header ? `<${header}>` : '';
@@ -621,7 +995,7 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
         const { line } = sf.getLineAndCharacterOfPosition(d.start);
         const qid = bodyLineToQueryId.get(line - headerLineCount);
         if (!qid) continue;
-        if (d.code === 2321) {
+        if (d.code === 2321 || d.code === 2589) {
           depthLimitedIds.add(qid);
           continue;
         }
@@ -646,8 +1020,8 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
         return { diagnostics, skippedIds, depthLimitedIds };
       }
       const mid = Math.floor(queries.length / 2);
-      const left = diagnoseBatch(queries.slice(0, mid));
-      const right = diagnoseBatch(queries.slice(mid));
+      const left = runBatchChunk(queries.slice(0, mid));
+      const right = runBatchChunk(queries.slice(mid));
       for (const part of [left, right]) {
         for (const [k, v] of part.diagnostics) diagnostics.set(k, v);
         for (const id of part.skippedIds) skippedIds.add(id);
@@ -658,9 +1032,87 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
     return { diagnostics, skippedIds, depthLimitedIds };
   };
 
+  const diagnoseBatch = (queries: DiagnosticQuery[]): DiagnoseBatchResult => {
+    const groups = new Map<string, string[]>();
+    const uniqueQueries: DiagnosticQuery[] = [];
+    for (const q of queries) {
+      const key = [
+        q.baseFile,
+        q.candFile,
+        q.baseAmbientSpec ?? '',
+        q.candAmbientSpec ?? '',
+        q.exportName,
+        q.kind,
+        q.direction,
+        (q.paramsHeader ?? []).join('\0'),
+        (q.argNames ?? []).join('\0'),
+      ].join('\u0001');
+      let ids = groups.get(key);
+      if (!ids) {
+        ids = [];
+        groups.set(key, ids);
+        uniqueQueries.push(q);
+      }
+      ids.push(q.id);
+    }
+
+    const chunks: DiagnosticQuery[][] = [];
+    let currentChunk: DiagnosticQuery[] = [];
+    let currentWeight = 0;
+    for (const q of uniqueQueries) {
+      const w = q.kind === 'generic' ? 4 : 1;
+      if (currentChunk.length > 0 && currentWeight + w > MAX_BATCH_CHUNK_WEIGHT) {
+        chunks.push(currentChunk);
+        currentChunk = [];
+        currentWeight = 0;
+      }
+      currentChunk.push(q);
+      currentWeight += w;
+    }
+    if (currentChunk.length > 0) chunks.push(currentChunk);
+
+    const uniqueDiagnostics = new Map<string, string[]>();
+    const uniqueSkippedIds = new Set<string>();
+    const uniqueDepthLimitedIds = new Set<string>();
+    for (const chunk of chunks) {
+      const part = runBatchChunk(chunk);
+      for (const [k, v] of part.diagnostics) uniqueDiagnostics.set(k, v);
+      for (const id of part.skippedIds) uniqueSkippedIds.add(id);
+      for (const id of part.depthLimitedIds) uniqueDepthLimitedIds.add(id);
+    }
+
+    const diagnostics = new Map<string, string[]>();
+    const skippedIds = new Set<string>();
+    const depthLimitedIds = new Set<string>();
+    for (const rep of uniqueQueries) {
+      const ids = groups.get(
+        [
+          rep.baseFile,
+          rep.candFile,
+          rep.baseAmbientSpec ?? '',
+          rep.candAmbientSpec ?? '',
+          rep.exportName,
+          rep.kind,
+          rep.direction,
+          (rep.paramsHeader ?? []).join('\0'),
+          (rep.argNames ?? []).join('\0'),
+        ].join('\u0001'),
+      )!;
+      const repDiags = uniqueDiagnostics.get(rep.id);
+      const repSkipped = uniqueSkippedIds.has(rep.id);
+      const repDepthLimited = uniqueDepthLimitedIds.has(rep.id);
+      for (const id of ids) {
+        if (repDiags !== undefined) diagnostics.set(id, [...repDiags]);
+        if (repSkipped) skippedIds.add(id);
+        if (repDepthLimited) depthLimitedIds.add(id);
+      }
+    }
+    return { diagnostics, skippedIds, depthLimitedIds };
+  };
+
   return {
     program: currentProgram,
-    checker: currentProgram.getTypeChecker(),
+    checker,
     baseRoot,
     candRoot,
     pkgName: opts.pkgName,
@@ -672,8 +1124,11 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
     hasIdenticalCanonicalTree,
     hasAmbientModules,
     getAmbientModuleSpec,
+    getUnresolvedExternalModules,
     isDeclarationCanonicallyEqual,
+    isSymbolTreeCanonicallyEqual,
     getSccClassNames,
+    getStubbedNames,
     getStubbedProgram,
     diagnoseAssignability,
     diagnoseBatch,
@@ -979,6 +1434,231 @@ function isDir(p: string): boolean {
   } catch {
     return false;
   }
+}
+
+function extractPackageRoot(spec: string): string {
+  if (spec.startsWith('@')) {
+    const parts = spec.split('/');
+    return parts.slice(0, 2).join('/');
+  }
+  return spec.split('/')[0] ?? spec;
+}
+
+function areEnumMetadataEqual(a: EnumMetadata, b: EnumMetadata): boolean {
+  if (a.isConst !== b.isConst || a.members.size !== b.members.size) return false;
+  for (const [k, v] of a.members) {
+    if (!b.members.has(k) || b.members.get(k) !== v) return false;
+  }
+  return true;
+}
+
+function stripAmbientPrefixes(text: string): string {
+  return text.replaceAll(AMBIENT_BASE_PREFIX, '').replaceAll(AMBIENT_CAND_PREFIX, '');
+}
+
+function isSafeCanonicalDeclKind(decl: ts.Declaration): boolean {
+  return (
+    ts.isFunctionDeclaration(decl) ||
+    ts.isClassDeclaration(decl) ||
+    ts.isInterfaceDeclaration(decl) ||
+    ts.isTypeAliasDeclaration(decl) ||
+    ts.isEnumDeclaration(decl) ||
+    ts.isVariableDeclaration(decl) ||
+    ts.isModuleDeclaration(decl) ||
+    ts.isPropertySignature(decl) ||
+    ts.isPropertyDeclaration(decl) ||
+    ts.isMethodSignature(decl) ||
+    ts.isMethodDeclaration(decl) ||
+    ts.isGetAccessorDeclaration(decl) ||
+    ts.isSetAccessorDeclaration(decl) ||
+    ts.isEnumMember(decl)
+  );
+}
+
+function resolveAliasForEq(checker: ts.TypeChecker, sym: ts.Symbol): ts.Symbol {
+  if (sym.flags & ts.SymbolFlags.Alias) {
+    const aliased = checker.getAliasedSymbol(sym);
+    if (aliased && aliased.getName() !== 'unknown') return aliased;
+  }
+  return sym;
+}
+
+function getFileImportKeyMap(
+  sf: ts.SourceFile,
+  cache: WeakMap<ts.SourceFile, Map<string, string>>,
+): Map<string, string> {
+  const cached = cache.get(sf);
+  if (cached) return cached;
+  const map = new Map<string, string>();
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier) && stmt.importClause) {
+      const modSpec = stmt.moduleSpecifier.text;
+      // Never assume unresolved relative/absolute imports are identical.
+      if (modSpec.startsWith('.') || modSpec.startsWith('/')) continue;
+      if (stmt.importClause.name) {
+        map.set(stmt.importClause.name.text, `${modSpec}\0default`);
+      }
+      const bindings = stmt.importClause.namedBindings;
+      if (bindings) {
+        if (ts.isNamespaceImport(bindings)) {
+          map.set(bindings.name.text, `${modSpec}\0*`);
+        } else if (ts.isNamedImports(bindings)) {
+          for (const el of bindings.elements) {
+            const origName = el.propertyName?.text ?? el.name.text;
+            map.set(el.name.text, `${modSpec}\0${origName}`);
+          }
+        }
+      }
+    } else if (
+      ts.isImportEqualsDeclaration(stmt) &&
+      ts.isExternalModuleReference(stmt.moduleReference) &&
+      ts.isStringLiteral(stmt.moduleReference.expression)
+    ) {
+      const modSpec = stmt.moduleReference.expression.text;
+      if (modSpec.startsWith('.') || modSpec.startsWith('/')) continue;
+      map.set(stmt.name.text, `${modSpec}\0=`);
+    }
+  }
+  cache.set(sf, map);
+  return map;
+}
+
+interface ExtractedRef {
+  sym?: ts.Symbol;
+  unresolvedKey: string | null;
+}
+
+function isUnresolvedAliasSymbol(checker: ts.TypeChecker, sym: ts.Symbol): boolean {
+  if (!(sym.flags & ts.SymbolFlags.Alias)) return false;
+  const aliased = checker.getAliasedSymbol(sym);
+  if (!aliased || aliased.getName() === 'unknown') return true;
+  return false;
+}
+
+function isLexicallyInside(sym: ts.Symbol, decl: ts.Declaration, sf: ts.SourceFile): boolean {
+  const decls = sym.declarations;
+  if (!decls || decls.length === 0) return false;
+  return decls.every((d) => d.getSourceFile() === sf && d.pos >= decl.pos && d.end <= decl.end);
+}
+
+function extractExternalRefs(
+  decl: ts.Declaration,
+  sf: ts.SourceFile,
+  checker: ts.TypeChecker,
+  importMapCache: WeakMap<ts.SourceFile, Map<string, string>>,
+): { refs: ExtractedRef[]; untrackable: boolean } {
+  const refs: ExtractedRef[] = [];
+  let untrackable = false;
+
+  const resolveEntityRef = (node: ts.EntityName | ts.Expression): void => {
+    const sym = checker.getSymbolAtLocation(node);
+    if (sym && !isUnresolvedAliasSymbol(checker, sym)) {
+      if ((sym.flags & ts.SymbolFlags.TypeParameter) !== 0 || isLexicallyInside(sym, decl, sf)) return;
+      refs.push({ sym, unresolvedKey: null });
+      return;
+    }
+    const importMap = getFileImportKeyMap(sf, importMapCache);
+    if (ts.isIdentifier(node)) {
+      const key = importMap.get(node.text) ?? null;
+      refs.push({ unresolvedKey: key });
+      return;
+    }
+    if (ts.isQualifiedName(node)) {
+      const left = getLeftmostEntityName(node);
+      const rootKey = importMap.get(left.text);
+      if (rootKey) {
+        const suffix = node.getText(sf).slice(left.getText(sf).length);
+        refs.push({ unresolvedKey: `${rootKey}\0${suffix}` });
+      } else {
+        refs.push({ unresolvedKey: null });
+      }
+      return;
+    }
+    if (ts.isPropertyAccessExpression(node)) {
+      let root: ts.Expression = node;
+      while (ts.isPropertyAccessExpression(root)) root = root.expression;
+      if (ts.isIdentifier(root) && importMap.has(root.text)) {
+        const rootKey = importMap.get(root.text)!;
+        const suffix = node.getText(sf).slice(root.getText(sf).length);
+        refs.push({ unresolvedKey: `${rootKey}\0${suffix}` });
+      } else {
+        refs.push({ unresolvedKey: null });
+      }
+      return;
+    }
+    untrackable = true;
+  };
+
+  const visit = (n: ts.Node): void => {
+    if (untrackable) return;
+    if (ts.isImportEqualsDeclaration(n)) {
+      if (ts.isEntityName(n.moduleReference)) {
+        resolveEntityRef(n.moduleReference);
+      } else {
+        untrackable = true;
+      }
+      return;
+    }
+    if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) {
+      untrackable = true;
+      return;
+    }
+    if (ts.isImportTypeNode(n)) {
+      if (ts.isLiteralTypeNode(n.argument) && ts.isStringLiteral(n.argument.literal)) {
+        const modSpec = n.argument.literal.text;
+        const sym = n.qualifier ? checker.getSymbolAtLocation(n.qualifier) : checker.getSymbolAtLocation(n);
+        if (sym && !isUnresolvedAliasSymbol(checker, sym)) {
+          if (!isLexicallyInside(sym, decl, sf)) {
+            refs.push({ sym, unresolvedKey: null });
+          }
+        } else if (!modSpec.startsWith('.') && !modSpec.startsWith('/')) {
+          const qual = n.qualifier ? n.qualifier.getText(sf) : '*';
+          refs.push({ unresolvedKey: `${modSpec}\0import:${qual}` });
+        } else {
+          untrackable = true;
+          return;
+        }
+      } else {
+        untrackable = true;
+        return;
+      }
+      if (n.typeArguments) for (const a of n.typeArguments) visit(a);
+      return;
+    }
+    if (ts.isTypeReferenceNode(n)) {
+      resolveEntityRef(n.typeName);
+      if (n.typeArguments) for (const a of n.typeArguments) visit(a);
+      return;
+    }
+    if (ts.isExpressionWithTypeArguments(n)) {
+      resolveEntityRef(n.expression);
+      if (n.typeArguments) for (const a of n.typeArguments) visit(a);
+      return;
+    }
+    if (ts.isTypeQueryNode(n)) {
+      resolveEntityRef(n.exprName);
+      if (n.typeArguments) for (const a of n.typeArguments) visit(a);
+      return;
+    }
+    if (ts.isComputedPropertyName(n)) {
+      if (ts.isIdentifier(n.expression) || ts.isPropertyAccessExpression(n.expression)) {
+        resolveEntityRef(n.expression);
+      } else {
+        ts.forEachChild(n, visit);
+      }
+      return;
+    }
+    ts.forEachChild(n, visit);
+  };
+
+  visit(decl);
+  return { refs, untrackable };
+}
+
+function getLeftmostEntityName(name: ts.QualifiedName): ts.Identifier {
+  let cur: ts.EntityName = name;
+  while (ts.isQualifiedName(cur)) cur = cur.left;
+  return cur;
 }
 
 function safeRealpath(p: string): string {

@@ -54,6 +54,20 @@ export function compareEntrypoints(
   const pendingDiagnostics: PendingDiagnostic[] = [];
   const pendingGenerics: PendingGenericCheck[] = [];
   const batchQueries: DiagnosticQuery[] = [];
+  let activeStubbedDual: DualProgram | null = null;
+  const stubbedPendingDiagnostics: PendingDiagnostic[] = [];
+  const stubbedPendingGenerics: PendingGenericCheck[] = [];
+  const stubbedBatchQueries: DiagnosticQuery[] = [];
+  const unresolvedSkips = new Map<string, string[]>();
+  const recordUnresolvedSkip = (kind: 'value' | 'type', sp: string, symbol: string): void => {
+    const key = `${kind}\0${sp}`;
+    let list = unresolvedSkips.get(key);
+    if (!list) {
+      list = [];
+      unresolvedSkips.set(key, list);
+    }
+    list.push(symbol);
+  };
 
   for (const [subpath, baseEp] of baseBySubpath) {
     const candEp = candBySubpath.get(subpath);
@@ -84,42 +98,24 @@ export function compareEntrypoints(
     }
 
     entrypointsCompared += 1;
-    const baseExports = collectExportMap(dual.checker, baseModSym);
-    const candExports = collectExportMap(dual.checker, candModSym);
+    const rawBaseExports = collectExportMap(dual.checker, baseModSym);
+    const rawCandExports = collectExportMap(dual.checker, candModSym);
 
     // Fast exact short-circuit: identical canonical entrypoint + transitive local deps.
     if (dual.hasIdenticalCanonicalTree(baseFile, candFile)) {
-      exportsCompared += baseExports.size;
+      exportsCompared += rawBaseExports.size;
       continue;
     }
 
-    // If any loaded declaration file contains a >= 3-class cyclic generic SCC,
-    // use the coinductive stubbed program to prevent exponential TS recursion / OOM.
-    const stubbedDual = dual.getStubbedProgram();
-    const activeDual = stubbedDual ?? dual;
-    const activeBaseSf = activeDual.program.getSourceFile(baseFile) ?? baseSf;
-    const activeCandSf = activeDual.program.getSourceFile(candFile) ?? candSf;
-    const activeBaseMod =
-      resolveModuleSymbol(activeDual.checker, activeBaseSf, dual.pkgName, importSpec, baseAmbientSpec) ?? baseModSym;
-    const activeCandMod =
-      resolveModuleSymbol(activeDual.checker, activeCandSf, dual.pkgName, importSpec, candAmbientSpec) ?? candModSym;
-    const activeBaseExports = stubbedDual ? collectExportMap(activeDual.checker, activeBaseMod) : baseExports;
-    const activeCandExports = stubbedDual ? collectExportMap(activeDual.checker, activeCandMod) : candExports;
-
-    const sccNames = collectAllSccNames(dual, baseFile, candFile);
-    const visitedModules = new Set<string>();
-    const entrypointDecls = collectEntrypointDeclTargets(activeDual.checker, activeBaseExports);
-    const baseExportNames = new Set(activeBaseExports.keys());
-    const activeBatchQueries: DiagnosticQuery[] = [];
-    const activePendingDiagnostics: PendingDiagnostic[] = [];
-    const activePendingGenerics: PendingGenericCheck[] = [];
-
-    for (const [exportName, baseSym] of activeBaseExports) {
+    // Filter out removed exports and canonically identical symbol trees BEFORE
+    // constructing or invoking the stubbed program or TS TypeChecker.
+    const changedExportNames: string[] = [];
+    for (const [exportName, rawBaseSym] of rawBaseExports) {
       exportsCompared += 1;
-      const candSym = activeCandExports.get(exportName);
-      const baseLoc = getSymbolLocation(baseSym, activeDual);
+      const rawCandSym = rawCandExports.get(exportName);
+      const baseLoc = getSymbolLocation(rawBaseSym, dual);
 
-      if (!candSym) {
+      if (!rawCandSym) {
         changes.push({
           id: `export/removed:${subpath}:${exportName}`,
           severity: 'major',
@@ -134,6 +130,77 @@ export function compareEntrypoints(
         continue;
       }
 
+      const rawBaseResolved = resolveAlias(dual.checker, rawBaseSym);
+      const rawCandResolved = resolveAlias(dual.checker, rawCandSym);
+      const rawBaseHasValue = hasValueFlag(rawBaseResolved) && !isTypeOnlyAlias(dual.checker, rawBaseSym);
+      const rawCandHasValue = hasValueFlag(rawCandResolved) && !isTypeOnlyAlias(dual.checker, rawCandSym);
+      if (rawBaseHasValue && !rawCandHasValue) {
+        changes.push({
+          id: `export/value-removed:${subpath}:${exportName}`,
+          severity: 'major',
+          category: 'export',
+          subpath,
+          symbol: exportName,
+          code: 'export/value-removed',
+          message: `Export "${exportName}" changed from a runtime value to type-only.`,
+          proof: buildValueUseProof(importSpec, exportName),
+          baselineLocation: baseLoc,
+          candidateLocation: getSymbolLocation(rawCandSym, dual),
+        });
+        continue;
+      }
+
+      if (
+        rawBaseResolved === rawCandResolved ||
+        dual.isSymbolTreeCanonicallyEqual(rawBaseResolved, rawCandResolved)
+      ) {
+        continue;
+      }
+      changedExportNames.push(exportName);
+    }
+
+    for (const [exportName, candSym] of rawCandExports) {
+      if (rawBaseExports.has(exportName)) continue;
+      changes.push({
+        id: `export/added:${subpath}:${exportName}`,
+        severity: 'minor',
+        category: 'export',
+        subpath,
+        symbol: exportName,
+        code: 'export/added',
+        message: `Added export "${exportName}" to "${importSpec}".`,
+        candidateLocation: getSymbolLocation(candSym, dual),
+      });
+    }
+
+    if (changedExportNames.length === 0) {
+      continue;
+    }
+
+    // Lazily build the coinductive stubbed program only if at least one export
+    // differs canonically and the package contains cyclic generic SCCs.
+    const stubbedDual = dual.getStubbedProgram();
+    if (stubbedDual) activeStubbedDual = stubbedDual;
+    const activeDual = stubbedDual ?? dual;
+    const activeBaseSf = activeDual.program.getSourceFile(baseFile) ?? baseSf;
+    const activeCandSf = activeDual.program.getSourceFile(candFile) ?? candSf;
+    const activeBaseMod =
+      resolveModuleSymbol(activeDual.checker, activeBaseSf, dual.pkgName, importSpec, baseAmbientSpec) ?? baseModSym;
+    const activeCandMod =
+      resolveModuleSymbol(activeDual.checker, activeCandSf, dual.pkgName, importSpec, candAmbientSpec) ?? candModSym;
+    const activeBaseExports = stubbedDual ? collectExportMap(activeDual.checker, activeBaseMod) : rawBaseExports;
+    const activeCandExports = stubbedDual ? collectExportMap(activeDual.checker, activeCandMod) : rawCandExports;
+
+    const visitedModules = new Set<string>();
+    const entrypointDecls = collectEntrypointDeclTargets(activeDual.checker, activeBaseExports);
+    const baseExportNames = new Set(activeBaseExports.keys());
+
+    for (const exportName of changedExportNames) {
+      const rawBaseSym = rawBaseExports.get(exportName)!;
+      const rawCandSym = rawCandExports.get(exportName)!;
+      const baseSym = activeBaseExports.get(exportName) ?? rawBaseSym;
+      const candSym = activeCandExports.get(exportName) ?? rawCandSym;
+      const baseLoc = getSymbolLocation(baseSym, activeDual);
       const candLoc = getSymbolLocation(candSym, activeDual);
       const pairChanges = compareExportPair({
         dual: activeDual,
@@ -147,13 +214,15 @@ export function compareEntrypoints(
         candAmbientSpec,
         baseSym,
         candSym,
+        rawBaseSym,
+        rawCandSym,
         baseLoc,
         candLoc,
         warnings,
-        pendingDiagnostics: stubbedDual ? activePendingDiagnostics : pendingDiagnostics,
-        pendingGenerics: stubbedDual ? activePendingGenerics : pendingGenerics,
-        batchQueries: stubbedDual ? activeBatchQueries : batchQueries,
-        sccNames,
+        recordUnresolvedSkip,
+        pendingDiagnostics: stubbedDual ? stubbedPendingDiagnostics : pendingDiagnostics,
+        pendingGenerics: stubbedDual ? stubbedPendingGenerics : pendingGenerics,
+        batchQueries: stubbedDual ? stubbedBatchQueries : batchQueries,
         visitedModules,
         entrypointDecls,
         baseExportNames,
@@ -161,29 +230,47 @@ export function compareEntrypoints(
       });
       changes.push(...pairChanges);
     }
-
-    for (const [exportName, candSym] of activeCandExports) {
-      if (activeBaseExports.has(exportName)) continue;
-      changes.push({
-        id: `export/added:${subpath}:${exportName}`,
-        severity: 'minor',
-        category: 'export',
-        subpath,
-        symbol: exportName,
-        code: 'export/added',
-        message: `Added export "${exportName}" to "${importSpec}".`,
-        candidateLocation: getSymbolLocation(candSym, activeDual),
-      });
-    }
-
-    if (stubbedDual && activeBatchQueries.length > 0) {
-      flushBatchDiagnostics(stubbedDual, activeBatchQueries, activePendingDiagnostics, activePendingGenerics, changes, warnings);
-    }
   }
 
-  // Run ALL deferred reason diagnostics & generic body checks in ONE batched ts.Program pass.
+  // Run ALL deferred reason diagnostics & generic body checks in chunked ts.Program passes.
+  if (activeStubbedDual && stubbedBatchQueries.length > 0) {
+    flushBatchDiagnostics(
+      activeStubbedDual,
+      stubbedBatchQueries,
+      stubbedPendingDiagnostics,
+      stubbedPendingGenerics,
+      changes,
+      warnings,
+    );
+  }
   if (batchQueries.length > 0) {
     flushBatchDiagnostics(dual, batchQueries, pendingDiagnostics, pendingGenerics, changes, warnings);
+  }
+
+  // Emit grouped unresolved any/error warnings and missing external dependency summary.
+  for (const [key, names] of unresolvedSkips) {
+    const sep = key.indexOf('\0');
+    const kind = key.slice(0, sep);
+    const sp = key.slice(sep + 1);
+    if (names.length <= 5) {
+      for (const name of names) {
+        warnings.push(
+          `Skipped ${kind} comparison for "${name}" in "${sp}" because its type resolved to any/error.`,
+        );
+      }
+    } else {
+      warnings.push(
+        `Skipped ${names.length} ${kind} comparison(s) in "${sp}" because their types resolved to any/error (e.g. ${names.slice(0, 5).join(', ')}).`,
+      );
+    }
+  }
+  if (unresolvedSkips.size > 0) {
+    const missing = dual.getUnresolvedExternalModules();
+    if (missing.length > 0) {
+      const preview = missing.slice(0, 10).join(', ');
+      const extra = missing.length > 10 ? ` (+${missing.length - 10} more)` : '';
+      warnings.push(`Unresolved external module(s): ${preview}${extra}.`);
+    }
   }
 
   return { changes, warnings, entrypointsCompared, exportsCompared };
@@ -278,13 +365,15 @@ interface CompareExportPairInput {
   candAmbientSpec?: string;
   baseSym: ts.Symbol;
   candSym: ts.Symbol;
+  rawBaseSym?: ts.Symbol;
+  rawCandSym?: ts.Symbol;
   baseLoc?: SourceLocation;
   candLoc?: SourceLocation;
   warnings: string[];
+  recordUnresolvedSkip: (kind: 'value' | 'type', subpath: string, symbol: string) => void;
   pendingDiagnostics: PendingDiagnostic[];
   pendingGenerics: PendingGenericCheck[];
   batchQueries: DiagnosticQuery[];
-  sccNames: Set<string>;
   visitedModules: Set<string>;
   entrypointDecls: Map<string, string>;
   baseExportNames: Set<string>;
@@ -305,10 +394,10 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
     baseLoc,
     candLoc,
     warnings,
+    recordUnresolvedSkip,
     pendingDiagnostics,
     pendingGenerics,
     batchQueries,
-    sccNames,
     visitedModules,
     entrypointDecls,
     baseExportNames,
@@ -340,9 +429,19 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
   }
 
   // O(1) short-circuit when identical-subtree aliasing resolved both symbols to the exact same symbol,
-  // or when both symbols come from corresponding canonically identical declaration subtrees.
+  // or when the raw symbol trees are canonically identical.
   if (baseSym === candSym) {
     return changes;
+  }
+  if (depth > 0 && input.rawBaseSym && input.rawCandSym) {
+    const rawBaseResolved = resolveAlias(rawDual.checker, input.rawBaseSym);
+    const rawCandResolved = resolveAlias(rawDual.checker, input.rawCandSym);
+    if (
+      rawBaseResolved === rawCandResolved ||
+      rawDual.isSymbolTreeCanonicallyEqual(rawBaseResolved, rawCandResolved)
+    ) {
+      return changes;
+    }
   }
   const bDeclFile = (baseSym.valueDeclaration ?? baseSym.declarations?.[0])?.getSourceFile().fileName;
   const cDeclFile = (candSym.valueDeclaration ?? candSym.declarations?.[0])?.getSourceFile().fileName;
@@ -369,9 +468,22 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
     return compareValueModulePair(input, baseSym, candSym, depth);
   }
 
-  // Coinductive member-by-member diff for cyclic generic SCC classes (avoids TS recursion OOM).
-  if (sccNames.size >= 3 && sccNames.has(baseSym.getName()) && (baseSym.flags & ts.SymbolFlags.Class) && (candSym.flags & ts.SymbolFlags.Class)) {
-    return compareSccClassPair(rawDual, dual, subpath, importSpec, exportName, baseSym, candSym, baseLoc, candLoc);
+  // Coinductive member-by-member diff for cyclic generic SCC classes/interfaces
+  // and polymorphic mapped recursive type aliases (avoids TS recursion OOM).
+  const stubbedNames = dual.getStubbedNames();
+  if (
+    stubbedNames.classOrIface.has(baseSym.getName()) &&
+    ((baseSym.flags & ts.SymbolFlags.Class) || (baseSym.flags & ts.SymbolFlags.Interface)) &&
+    ((candSym.flags & ts.SymbolFlags.Class) || (candSym.flags & ts.SymbolFlags.Interface))
+  ) {
+    return compareSccDeclPair(rawDual, dual, subpath, importSpec, exportName, baseSym, candSym, baseLoc, candLoc);
+  }
+  if (
+    stubbedNames.typeAlias.has(baseSym.getName()) &&
+    (baseSym.flags & ts.SymbolFlags.TypeAlias) &&
+    (candSym.flags & ts.SymbolFlags.TypeAlias)
+  ) {
+    return compareSccTypeAliasPair(rawDual, dual, subpath, importSpec, exportName, baseSym, candSym, baseLoc, candLoc);
   }
 
   const baseHasType = hasTypeFlag(baseSym);
@@ -447,9 +559,7 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
       const newType = checker.getTypeOfSymbolAtLocation(candSym, candDecl);
 
       if (isUnresolvedAny(oldType) || isUnresolvedAny(newType)) {
-        warnings.push(
-          `Skipped value comparison for "${exportName}" in "${subpath}" because its type resolved to any/error.`,
-        );
+        recordUnresolvedSkip('value', subpath, exportName);
       } else {
         const candToBase = safeIsAssignable(checker, newType, oldType, `${exportName} in "${subpath}"`, warnings);
         const baseToCand =
@@ -574,9 +684,7 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
     const newType = checker.getDeclaredTypeOfSymbol(candSym);
 
     if (isUnresolvedAny(oldType) || isUnresolvedAny(newType)) {
-      warnings.push(
-        `Skipped type comparison for "${exportName}" in "${subpath}" because its type resolved to any/error.`,
-      );
+      recordUnresolvedSkip('type', subpath, exportName);
       return changes;
     }
 
@@ -962,17 +1070,6 @@ function areDependentConstraintsIdentical(
   return a.usesParam && b.usesParam && a.text === b.text;
 }
 
-function collectAllSccNames(dual: DualProgram, _baseFile: string, _candFile: string): Set<string> {
-  const union = new Set<string>();
-  for (const sf of dual.program.getSourceFiles()) {
-    if (!sf.fileName.startsWith('/__typebreak_')) continue;
-    for (const name of dual.getSccClassNames(sf.fileName)) {
-      union.add(name);
-    }
-  }
-  return union;
-}
-
 function collectEntrypointDeclTargets(
   checker: ts.TypeChecker,
   exports: Map<string, ts.Symbol>,
@@ -993,7 +1090,7 @@ function compareValueModulePair(
   depth: number,
 ): ApiChange[] {
   if (depth >= 3) return [];
-  const { dual, subpath, importSpec, exportName, visitedModules, entrypointDecls } = input;
+  const { dual, rawDual, subpath, importSpec, exportName, visitedModules, entrypointDecls } = input;
   const checker = dual.checker;
   const baseDeclFile = baseSym.declarations?.[0]?.getSourceFile().fileName ?? '';
   const candDeclFile = candSym.declarations?.[0]?.getSourceFile().fileName ?? '';
@@ -1003,6 +1100,16 @@ function compareValueModulePair(
 
   const baseMembers = collectExportMap(checker, baseSym);
   const candMembers = collectExportMap(checker, candSym);
+  const rawBaseMod = input.rawBaseSym ? resolveAlias(rawDual.checker, input.rawBaseSym) : undefined;
+  const rawCandMod = input.rawCandSym ? resolveAlias(rawDual.checker, input.rawCandSym) : undefined;
+  const rawBaseMembers =
+    rawBaseMod && (rawBaseMod.flags & ts.SymbolFlags.ValueModule)
+      ? collectExportMap(rawDual.checker, rawBaseMod)
+      : undefined;
+  const rawCandMembers =
+    rawCandMod && (rawCandMod.flags & ts.SymbolFlags.ValueModule)
+      ? collectExportMap(rawDual.checker, rawCandMod)
+      : undefined;
 
   // If this namespace re-exports the exact same module members already compared at top-level
   // (e.g. `import * as z from './external'; export * from './external'; export { z }; export default z;`),
@@ -1045,6 +1152,8 @@ function compareValueModulePair(
         exportName: fullSymbol,
         baseSym: mBaseSym,
         candSym: mCandSym,
+        rawBaseSym: rawBaseMembers?.get(mName),
+        rawCandSym: rawCandMembers?.get(mName),
         baseLoc,
         candLoc: getSymbolLocation(mCandSym, dual),
         depth: depth + 1,
@@ -1076,7 +1185,7 @@ interface ParsedClassMember {
   rawText: string;
 }
 
-function compareSccClassPair(
+function compareSccDeclPair(
   rawDual: DualProgram,
   stubbedDual: DualProgram,
   subpath: string,
@@ -1088,8 +1197,12 @@ function compareSccClassPair(
   candLoc?: SourceLocation,
 ): ApiChange[] {
   const changes: ApiChange[] = [];
-  const baseDecl = baseSym.declarations?.find((d) => ts.isClassDeclaration(d)) ?? baseSym.declarations?.[0];
-  const candDecl = candSym.declarations?.find((d) => ts.isClassDeclaration(d)) ?? candSym.declarations?.[0];
+  const baseDecl =
+    baseSym.declarations?.find((d) => ts.isClassDeclaration(d) || ts.isInterfaceDeclaration(d)) ??
+    baseSym.declarations?.[0];
+  const candDecl =
+    candSym.declarations?.find((d) => ts.isClassDeclaration(d) || ts.isInterfaceDeclaration(d)) ??
+    candSym.declarations?.[0];
   if (!baseDecl || !candDecl) return changes;
 
   const baseFile = baseDecl.getSourceFile().fileName;
@@ -1098,58 +1211,110 @@ function compareSccClassPair(
   const candOrig = rawDual.readOriginalText(candFile);
   if (!baseOrig || !candOrig) return changes;
 
-  const baseCls = findClassNodeByName(baseFile, baseOrig, baseSym.getName());
-  const candCls = findClassNodeByName(candFile, candOrig, candSym.getName());
-  if (!baseCls || !candCls) return changes;
+  const baseNodeRes = findClassOrInterfaceNodeByName(baseFile, baseOrig, baseSym.getName());
+  const candNodeRes = findClassOrInterfaceNodeByName(candFile, candOrig, candSym.getName());
+  if (!baseNodeRes || !candNodeRes) return changes;
 
-  const bMeta = extractClassMetadata(baseFile, baseOrig).get(baseSym.getName());
-  const cMeta = extractClassMetadata(candFile, candOrig).get(candSym.getName());
-  if (bMeta && cMeta) {
-    if (!bMeta.isAbstract && cMeta.isAbstract) {
-      changes.push({
-        id: `class/became-abstract:${subpath}:${exportName}`,
-        severity: 'major',
-        category: 'class',
-        subpath,
-        symbol: exportName,
-        code: 'class/became-abstract',
-        message: `Class "${exportName}" became abstract and can no longer be instantiated directly.`,
-        proof: `import { ${exportName} } from ${JSON.stringify(importSpec)};\nnew ${exportName}(/* ... */);`,
-        baselineLocation: baseLoc,
-        candidateLocation: candLoc,
-      });
-    }
-    if (visibilityRank(cMeta.constructorVisibility) < visibilityRank(bMeta.constructorVisibility)) {
-      changes.push({
-        id: `class/constructor-narrowed:${subpath}:${exportName}`,
-        severity: 'major',
-        category: 'class',
-        subpath,
-        symbol: exportName,
-        code: 'class/constructor-narrowed',
-        message: `Class "${exportName}" constructor visibility narrowed from ${bMeta.constructorVisibility} to ${cMeta.constructorVisibility}.`,
-        proof: `import { ${exportName} } from ${JSON.stringify(importSpec)};\nnew ${exportName}(/* ... */);`,
-        baselineLocation: baseLoc,
-        candidateLocation: candLoc,
-      });
+  const isClass = ts.isClassDeclaration(baseNodeRes.node) && ts.isClassDeclaration(candNodeRes.node);
+  const category: ChangeCategory = isClass ? 'class' : 'interface';
+
+  if (isClass) {
+    const bMeta = extractClassMetadata(baseFile, baseOrig).get(baseSym.getName());
+    const cMeta = extractClassMetadata(candFile, candOrig).get(candSym.getName());
+    if (bMeta && cMeta) {
+      if (!bMeta.isAbstract && cMeta.isAbstract) {
+        changes.push({
+          id: `class/became-abstract:${subpath}:${exportName}`,
+          severity: 'major',
+          category: 'class',
+          subpath,
+          symbol: exportName,
+          code: 'class/became-abstract',
+          message: `Class "${exportName}" became abstract and can no longer be instantiated directly.`,
+          proof: `import { ${exportName} } from ${JSON.stringify(importSpec)};\nnew ${exportName}(/* ... */);`,
+          baselineLocation: baseLoc,
+          candidateLocation: candLoc,
+        });
+      }
+      if (visibilityRank(cMeta.constructorVisibility) < visibilityRank(bMeta.constructorVisibility)) {
+        changes.push({
+          id: `class/constructor-narrowed:${subpath}:${exportName}`,
+          severity: 'major',
+          category: 'class',
+          subpath,
+          symbol: exportName,
+          code: 'class/constructor-narrowed',
+          message: `Class "${exportName}" constructor visibility narrowed from ${bMeta.constructorVisibility} to ${cMeta.constructorVisibility}.`,
+          proof: `import { ${exportName} } from ${JSON.stringify(importSpec)};\nnew ${exportName}(/* ... */);`,
+          baselineLocation: baseLoc,
+          candidateLocation: candLoc,
+        });
+      }
     }
   }
 
-  const baseMembers = extractPublicProtectedMembers(baseCls.cls, baseCls.sf);
-  const candMembers = extractPublicProtectedMembers(candCls.cls, candCls.sf);
+  // Compare heritage clauses (extends / implements).
+  const bHeritage = getNormalizedExtendsClause(baseNodeRes.node, baseNodeRes.sf);
+  const cHeritage = getNormalizedExtendsClause(candNodeRes.node, candNodeRes.sf);
+  if (bHeritage !== cHeritage) {
+    const code = isClass ? 'class/heritage-changed' : 'type/incompatible-change';
+    if (bHeritage && !cHeritage) {
+      changes.push({
+        id: `${code}:${subpath}:${exportName}:heritage`,
+        severity: 'major',
+        category,
+        subpath,
+        symbol: exportName,
+        code,
+        message: `Removed heritage clause "${bHeritage}" from "${exportName}".`,
+        proof: buildTypeProof(importSpec, exportName, 'output'),
+        baselineLocation: baseLoc,
+        candidateLocation: candLoc,
+      });
+    } else if (bHeritage && cHeritage) {
+      const heritageErrors = verifySccHeritageWithStubs(
+        stubbedDual,
+        baseFile,
+        candFile,
+        baseNodeRes.node,
+        candNodeRes.node,
+        bHeritage,
+        cHeritage,
+        !isClass,
+      );
+      if (heritageErrors.length > 0) {
+        changes.push({
+          id: `${code}:${subpath}:${exportName}:heritage`,
+          severity: 'major',
+          category,
+          subpath,
+          symbol: exportName,
+          code,
+          message: `Incompatible heritage clause change in "${exportName}" (${bHeritage} → ${cHeritage}).`,
+          reason: heritageErrors[0],
+          proof: buildTypeProof(importSpec, exportName, 'output'),
+          baselineLocation: baseLoc,
+          candidateLocation: candLoc,
+        });
+      }
+    }
+  }
+
+  const baseMembers = extractPublicProtectedMembers(baseNodeRes.node, baseNodeRes.sf);
+  const candMembers = extractPublicProtectedMembers(candNodeRes.node, candNodeRes.sf);
 
   for (const [key, bGroup] of baseMembers) {
     const cGroup = candMembers.get(key);
     const memberName = bGroup[0]!.name;
     if (!cGroup || cGroup.length === 0) {
       changes.push({
-        id: `class/member-removed:${subpath}:${exportName}.${memberName}`,
+        id: `${isClass ? 'class' : 'type'}/member-removed:${subpath}:${exportName}.${memberName}`,
         severity: 'major',
-        category: 'class',
+        category,
         subpath,
         symbol: `${exportName}.${memberName}`,
-        code: 'class/member-removed',
-        message: `Removed member "${memberName}" from class "${exportName}".`,
+        code: isClass ? 'class/member-removed' : 'type/output-incompatible',
+        message: `Removed member "${memberName}" from ${category} "${exportName}".`,
         proof: `import type { ${exportName} } from ${JSON.stringify(importSpec)};\ndeclare const inst: ${exportName};\nvoid inst.${memberName};`,
         baselineLocation: baseLoc,
         candidateLocation: candLoc,
@@ -1169,7 +1334,7 @@ function compareSccClassPair(
       changes.push({
         id: `class/member-visibility-narrowed:${subpath}:${exportName}.${memberName}`,
         severity: 'major',
-        category: 'class',
+        category,
         subpath,
         symbol: `${exportName}.${memberName}`,
         code: 'class/member-visibility-narrowed',
@@ -1183,9 +1348,9 @@ function compareSccClassPair(
     const cSet = new Set(cCanons);
     if (bCanons.every((t) => cSet.has(t))) {
       changes.push({
-        id: `class/member-overload-added:${subpath}:${exportName}.${memberName}`,
+        id: `${isClass ? 'class' : 'type'}/member-overload-added:${subpath}:${exportName}.${memberName}`,
         severity: 'minor',
-        category: 'class',
+        category,
         subpath,
         symbol: `${exportName}.${memberName}`,
         code: 'class/member-overload-added',
@@ -1195,15 +1360,24 @@ function compareSccClassPair(
       continue;
     }
 
-    const checkErrors = verifySccMemberWithStubs(stubbedDual, baseFile, candFile, baseCls.cls, candCls.cls, bGroup, cGroup);
+    const checkErrors = verifySccMemberWithStubs(
+      stubbedDual,
+      baseFile,
+      candFile,
+      baseNodeRes.node,
+      candNodeRes.node,
+      bGroup,
+      cGroup,
+      !isClass,
+    );
     if (checkErrors.length > 0) {
       changes.push({
-        id: `class/member-incompatible:${subpath}:${exportName}.${memberName}`,
+        id: `${isClass ? 'class' : 'type'}/member-incompatible:${subpath}:${exportName}.${memberName}`,
         severity: 'major',
-        category: 'class',
+        category,
         subpath,
         symbol: `${exportName}.${memberName}`,
-        code: 'class/member-incompatible',
+        code: isClass ? 'class/member-incompatible' : 'type/incompatible-change',
         message: `Incompatible change in "${exportName}.${memberName}".`,
         reason: checkErrors[0],
         proof: `import type { ${exportName} } from ${JSON.stringify(importSpec)};\ndeclare const inst: ${exportName};\nvoid inst.${memberName};`,
@@ -1218,15 +1392,17 @@ function compareSccClassPair(
     const memberName = cGroup[0]!.name;
     const isAbs = cGroup.some((m) => m.isAbstract);
     changes.push({
-      id: `${isAbs ? 'class/abstract-member-added' : 'class/member-added'}:${subpath}:${exportName}.${memberName}`,
-      severity: isAbs ? 'major' : 'minor',
-      category: 'class',
+      id: `${isAbs ? 'class/abstract-member-added' : `${isClass ? 'class' : 'type'}/member-added`}:${subpath}:${exportName}.${memberName}`,
+      severity: isAbs || !isClass ? 'major' : 'minor',
+      category,
       subpath,
       symbol: `${exportName}.${memberName}`,
-      code: isAbs ? 'class/abstract-member-added' : 'class/member-added',
+      code: isAbs ? 'class/abstract-member-added' : isClass ? 'class/member-added' : 'type/input-incompatible',
       message: isAbs
         ? `Added abstract member "${memberName}" to class "${exportName}".`
-        : `Added public member "${memberName}" to class "${exportName}".`,
+        : isClass
+          ? `Added public member "${memberName}" to class "${exportName}".`
+          : `Added member "${memberName}" to interface "${exportName}".`,
       baselineLocation: baseLoc,
       candidateLocation: candLoc,
     });
@@ -1235,31 +1411,180 @@ function compareSccClassPair(
   return changes;
 }
 
-function findClassNodeByName(
+function compareSccTypeAliasPair(
+  rawDual: DualProgram,
+  stubbedDual: DualProgram,
+  subpath: string,
+  importSpec: string,
+  exportName: string,
+  baseSym: ts.Symbol,
+  candSym: ts.Symbol,
+  baseLoc?: SourceLocation,
+  candLoc?: SourceLocation,
+): ApiChange[] {
+  const baseDecl =
+    baseSym.declarations?.find((d) => ts.isTypeAliasDeclaration(d)) ?? baseSym.declarations?.[0];
+  const candDecl =
+    candSym.declarations?.find((d) => ts.isTypeAliasDeclaration(d)) ?? candSym.declarations?.[0];
+  if (!baseDecl || !candDecl) return [];
+
+  const baseFile = baseDecl.getSourceFile().fileName;
+  const candFile = candDecl.getSourceFile().fileName;
+  const baseOrig = rawDual.readOriginalText(baseFile);
+  const candOrig = rawDual.readOriginalText(candFile);
+  if (!baseOrig || !candOrig) return [];
+
+  const bRes = findTypeAliasNodeByName(baseFile, baseOrig, baseSym.getName());
+  const cRes = findTypeAliasNodeByName(candFile, candOrig, candSym.getName());
+  if (!bRes || !cRes) return [];
+
+  if (canonicalizeNodeText(bRes.node, bRes.sf) === canonicalizeNodeText(cRes.node, cRes.sf)) {
+    return [];
+  }
+
+  const baseSpec = baseFile.replace(/\.d\.mts$/, '.mjs').replace(/\.d\.cts$/, '.cjs').replace(/\.d\.ts$/, '');
+  const candSpec = candFile.replace(/\.d\.mts$/, '.mjs').replace(/\.d\.cts$/, '.cjs').replace(/\.d\.ts$/, '');
+  const bParamNames = new Set((bRes.node.typeParameters ?? []).map((p) => p.name.text));
+  const cParamNames = new Set((cRes.node.typeParameters ?? []).map((p) => p.name.text));
+  const qualifySelf = (node: ts.TypeNode, sf: ts.SourceFile, alias: string, paramNames: Set<string>): string => {
+    const start0 = node.getStart(sf);
+    const edits: Array<{ start: number; end: number; replacement: string }> = [];
+    const visit = (n: ts.Node): void => {
+      if (ts.isTypeReferenceNode(n) && ts.isIdentifier(n.typeName)) {
+        const name = n.typeName.text;
+        if (!paramNames.has(name) && !BATCH_BUILTIN_TYPES.has(name)) {
+          edits.push({ start: n.typeName.getStart(sf), end: n.typeName.getEnd(), replacement: `${alias}.${name}` });
+        }
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(node);
+    let out = node.getText(sf);
+    edits.sort((a, b) => b.start - a.start || b.end - a.end);
+    for (const e of edits) {
+      out = out.slice(0, e.start - start0) + e.replacement + out.slice(e.end - start0);
+    }
+    return out;
+  };
+  const bRhs = qualifySelf(bRes.node.type, bRes.sf, '__B', bParamNames);
+  const cRhs = qualifySelf(cRes.node.type, cRes.sf, '__C', cParamNames);
+  const bTp = bRes.node.typeParameters?.map((p) => p.name.text) ?? [];
+  const cTp = cRes.node.typeParameters?.map((p) => p.name.text) ?? [];
+  const bHeader = bTp.length ? `<${bTp.map((t) => `${t} = any`).join(', ')}>` : '';
+  const cHeader = cTp.length ? `<${cTp.map((t) => `${t} = any`).join(', ')}>` : '';
+  const args = bTp.map((_, idx) => `__TB_T${idx}`);
+  const tParams = args.length ? `<${args.join(', ')}>` : '';
+  const argList = args.join(', ');
+  const snippet = [
+    `import type * as __B from ${JSON.stringify(baseSpec)};`,
+    `import type * as __C from ${JSON.stringify(candSpec)};`,
+    `type __TB_TA_B${bHeader} = ${bRhs};`,
+    `type __TB_TA_C${cHeader} = ${cRhs};`,
+    `const __tb_c2b = ${tParams}(x: __TB_TA_C<${argList}>): __TB_TA_B<${argList}> => x;`,
+    `const __tb_b2c = ${tParams}(x: __TB_TA_B<${argList}>): __TB_TA_C<${argList}> => x;`,
+  ].join('\n');
+  const errs = stubbedDual
+    .diagnoseAssignability(snippet)
+    .filter((e) => !e.includes('Cannot find name') && !e.includes('has no exported member'));
+  if (errs.length === 0) return [];
+  return [
+    {
+      id: `type/incompatible-change:${subpath}:${exportName}`,
+      severity: 'major',
+      category: 'type-alias',
+      subpath,
+      symbol: exportName,
+      code: 'type/incompatible-change',
+      message: `Incompatible recursive type alias change in "${exportName}".`,
+      reason: errs[0],
+      proof: buildTypeProof(importSpec, exportName, 'both'),
+      baselineLocation: baseLoc,
+      candidateLocation: candLoc,
+    },
+  ];
+}
+
+function getNormalizedExtendsClause(
+  node: ts.ClassDeclaration | ts.InterfaceDeclaration,
+  sf: ts.SourceFile,
+): string {
+  const clause = node.heritageClauses?.find((c) => c.token === ts.SyntaxKind.ExtendsKeyword);
+  if (!clause) return '';
+  return clause.getText(sf).replace(/\s+/g, ' ').trim();
+}
+
+function verifySccHeritageWithStubs(
+  stubbedDual: DualProgram,
+  baseFile: string,
+  candFile: string,
+  baseNode: ts.ClassDeclaration | ts.InterfaceDeclaration,
+  candNode: ts.ClassDeclaration | ts.InterfaceDeclaration,
+  bExtends: string,
+  cExtends: string,
+  isInterface: boolean,
+): string[] {
+  const baseSpec = baseFile.replace(/\.d\.mts$/, '.mjs').replace(/\.d\.cts$/, '.cjs').replace(/\.d\.ts$/, '');
+  const candSpec = candFile.replace(/\.d\.mts$/, '.mjs').replace(/\.d\.cts$/, '.cjs').replace(/\.d\.ts$/, '');
+  const bTp = baseNode.typeParameters?.map((p) => `${p.name.text} = any`).join(', ') ?? '';
+  const cTp = candNode.typeParameters?.map((p) => `${p.name.text} = any`).join(', ') ?? '';
+  const bHeader = bTp ? `<${bTp}>` : '';
+  const cHeader = cTp ? `<${cTp}>` : '';
+  const kw = isInterface ? 'interface' : 'declare class';
+  const snippet = [
+    `import type * as __B from ${JSON.stringify(baseSpec)};`,
+    `import type * as __C from ${JSON.stringify(candSpec)};`,
+    `${kw} __TB_HB${bHeader} ${bExtends} {}`,
+    `${kw} __TB_HC${cHeader} ${cExtends} {}`,
+    `const __tb_c2b: __TB_HB = null as unknown as __TB_HC;`,
+    ...(isInterface ? [`const __tb_b2c: __TB_HC = null as unknown as __TB_HB;`] : []),
+  ].join('\n');
+  return stubbedDual.diagnoseAssignability(snippet).filter((e) => !e.includes('Cannot find name'));
+}
+
+function findClassOrInterfaceNodeByName(
   fileName: string,
   sourceText: string,
-  className: string,
-): { sf: ts.SourceFile; cls: ts.ClassDeclaration } | null {
+  name: string,
+): { sf: ts.SourceFile; node: ts.ClassDeclaration | ts.InterfaceDeclaration } | null {
   const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.ESNext, true);
-  let found: ts.ClassDeclaration | undefined;
+  let found: ts.ClassDeclaration | ts.InterfaceDeclaration | undefined;
   const visit = (n: ts.Node): void => {
     if (found) return;
-    if (ts.isClassDeclaration(n) && n.name?.text === className) {
+    if ((ts.isClassDeclaration(n) || ts.isInterfaceDeclaration(n)) && n.name?.text === name) {
       found = n;
       return;
     }
     ts.forEachChild(n, visit);
   };
   visit(sf);
-  return found ? { sf, cls: found } : null;
+  return found ? { sf, node: found } : null;
+}
+
+function findTypeAliasNodeByName(
+  fileName: string,
+  sourceText: string,
+  name: string,
+): { sf: ts.SourceFile; node: ts.TypeAliasDeclaration } | null {
+  const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.ESNext, true);
+  let found: ts.TypeAliasDeclaration | undefined;
+  const visit = (n: ts.Node): void => {
+    if (found) return;
+    if (ts.isTypeAliasDeclaration(n) && n.name.text === name) {
+      found = n;
+      return;
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return found ? { sf, node: found } : null;
 }
 
 function extractPublicProtectedMembers(
-  cls: ts.ClassDeclaration,
+  node: ts.ClassDeclaration | ts.InterfaceDeclaration,
   sf: ts.SourceFile,
 ): Map<string, ParsedClassMember[]> {
   const map = new Map<string, ParsedClassMember[]>();
-  for (const member of cls.members) {
+  for (const member of node.members) {
     if (member.name && ts.isPrivateIdentifier(member.name)) continue;
     const mods = ts.canHaveModifiers(member) ? ts.getModifiers(member) : undefined;
     if (mods?.some((m) => m.kind === ts.SyntaxKind.PrivateKeyword)) continue;
@@ -1270,6 +1595,9 @@ function extractPublicProtectedMembers(
       : 'public';
     let name: string;
     if (ts.isConstructorDeclaration(member)) name = 'constructor';
+    else if (ts.isCallSignatureDeclaration(member)) name = '__call__';
+    else if (ts.isConstructSignatureDeclaration(member)) name = '__construct__';
+    else if (ts.isIndexSignatureDeclaration(member)) name = '__index__';
     else if (member.name) name = member.name.getText(sf);
     else continue;
 
@@ -1287,25 +1615,28 @@ function verifySccMemberWithStubs(
   stubbedDual: DualProgram,
   baseFile: string,
   candFile: string,
-  baseCls: ts.ClassDeclaration,
-  candCls: ts.ClassDeclaration,
+  baseNode: ts.ClassDeclaration | ts.InterfaceDeclaration,
+  candNode: ts.ClassDeclaration | ts.InterfaceDeclaration,
   bGroup: ParsedClassMember[],
   cGroup: ParsedClassMember[],
+  isInterface: boolean,
 ): string[] {
   const baseSpec = baseFile.replace(/\.d\.mts$/, '.mjs').replace(/\.d\.cts$/, '.cjs').replace(/\.d\.ts$/, '');
   const candSpec = candFile.replace(/\.d\.mts$/, '.mjs').replace(/\.d\.cts$/, '.cjs').replace(/\.d\.ts$/, '');
-  const bTp = baseCls.typeParameters?.map((p) => p.name.text).join(', ') ?? '';
-  const cTp = candCls.typeParameters?.map((p) => p.name.text).join(', ') ?? '';
+  const bTp = baseNode.typeParameters?.map((p) => p.name.text).join(', ') ?? '';
+  const cTp = candNode.typeParameters?.map((p) => p.name.text).join(', ') ?? '';
   const stripMods = (text: string): string =>
     text.replace(/\b(public|protected|private|abstract|override)\s+/g, '');
   const bHeader = bTp ? `<${bTp.split(',').map((t) => `${t.trim()} = any`).join(', ')}>` : '';
   const cHeader = cTp ? `<${cTp.split(',').map((t) => `${t.trim()} = any`).join(', ')}>` : '';
+  const kw = isInterface ? 'interface' : 'declare class';
   const snippet = [
     `import type * as __B from ${JSON.stringify(baseSpec)};`,
     `import type * as __C from ${JSON.stringify(candSpec)};`,
-    `declare class __TB_B${bHeader} { ${bGroup.map((m) => stripMods(m.rawText)).join('\n')} }`,
-    `declare class __TB_C${cHeader} { ${cGroup.map((m) => stripMods(m.rawText)).join('\n')} }`,
+    `${kw} __TB_B${bHeader} { ${bGroup.map((m) => stripMods(m.rawText)).join('\n')} }`,
+    `${kw} __TB_C${cHeader} { ${cGroup.map((m) => stripMods(m.rawText)).join('\n')} }`,
     `const __tb_check: __TB_B = null as unknown as __TB_C;`,
+    ...(isInterface ? [`const __tb_check_rev: __TB_C = null as unknown as __TB_B;`] : []),
   ].join('\n');
   const errs = stubbedDual.diagnoseAssignability(snippet);
   return errs.filter((e) => !e.includes('Cannot find name'));
@@ -1542,6 +1873,12 @@ function collectExportMap(checker: ts.TypeChecker, moduleSymbol: ts.Symbol): Map
     if (name.startsWith('__tb_')) continue;
     map.set(name, sym);
   }
+  if (map.size === 0) {
+    const eq = moduleSymbol.exports?.get(ts.InternalSymbolName.ExportEquals);
+    if (eq) {
+      map.set('export=', eq);
+    }
+  }
   return map;
 }
 
@@ -1696,6 +2033,9 @@ function buildFallbackTypeReason(checker: ts.TypeChecker, oldType: ts.Type, newT
 }
 
 function buildImportProof(importSpec: string, exportName: string): string {
+  if (exportName === 'export=') {
+    return `import pkg = require(${JSON.stringify(importSpec)});\nvoid pkg;`;
+  }
   if (exportName === 'default') {
     return `import pkgDefault from ${JSON.stringify(importSpec)};\nvoid pkgDefault;`;
   }
@@ -1703,6 +2043,9 @@ function buildImportProof(importSpec: string, exportName: string): string {
 }
 
 function buildValueUseProof(importSpec: string, exportName: string): string {
+  if (exportName === 'export=') {
+    return `import pkg = require(${JSON.stringify(importSpec)});\nconsole.log(pkg);`;
+  }
   if (exportName === 'default') {
     return `import pkgDefault from ${JSON.stringify(importSpec)};\nconsole.log(pkgDefault);`;
   }
@@ -1718,10 +2061,12 @@ function buildValueProof(
   isClass: boolean,
 ): string {
   const impLine =
-    exportName === 'default'
-      ? `import pkgDefault from ${JSON.stringify(importSpec)};`
-      : `import { ${exportName} } from ${JSON.stringify(importSpec)};`;
-  const ref = exportName === 'default' ? 'pkgDefault' : exportName;
+    exportName === 'export='
+      ? `import pkg = require(${JSON.stringify(importSpec)});`
+      : exportName === 'default'
+        ? `import pkgDefault from ${JSON.stringify(importSpec)};`
+        : `import { ${exportName} } from ${JSON.stringify(importSpec)};`;
+  const ref = exportName === 'export=' ? 'pkg' : exportName === 'default' ? 'pkgDefault' : exportName;
 
   if (isClass) {
     return `${impLine}\ntype BaselineCtor = ${formatShortType(checker, oldType)};\nconst _check: BaselineCtor = ${ref}; // fails on candidate`;
@@ -1740,14 +2085,16 @@ function buildTypeProof(
   direction: 'input' | 'output' | 'both' = 'output',
 ): string {
   const impLine =
-    exportName === 'default'
-      ? `import type Target from ${JSON.stringify(importSpec)};`
-      : `import type { ${exportName} as Target } from ${JSON.stringify(importSpec)};`;
+    exportName === 'export='
+      ? `import type Target = require(${JSON.stringify(importSpec)});`
+      : exportName === 'default'
+        ? `import type Target from ${JSON.stringify(importSpec)};`
+        : `import type { ${exportName} as Target } from ${JSON.stringify(importSpec)};`;
   if (direction === 'input') {
-    return `${impLine}\ndeclare const baselineValue: Baseline${exportName};\nconst _check: Target = baselineValue; // fails on candidate`;
+    return `${impLine}\ndeclare const baselineValue: Baseline${exportName === 'export=' ? '' : exportName};\nconst _check: Target = baselineValue; // fails on candidate`;
   }
   if (direction === 'output') {
-    return `${impLine}\ndeclare const candidateValue: Target;\nconst _check: Baseline${exportName} = candidateValue; // fails on candidate`;
+    return `${impLine}\ndeclare const candidateValue: Target;\nconst _check: Baseline${exportName === 'export=' ? '' : exportName} = candidateValue; // fails on candidate`;
   }
-  return `${impLine}\ndeclare const baselineValue: Baseline${exportName};\nconst _check: Target = baselineValue; // fails on candidate`;
+  return `${impLine}\ndeclare const baselineValue: Baseline${exportName === 'export=' ? '' : exportName};\nconst _check: Target = baselineValue; // fails on candidate`;
 }
