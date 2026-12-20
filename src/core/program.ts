@@ -242,6 +242,34 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
 
   const baseSideHost = sideHost(BASELINE_ROOT);
   const candSideHost = sideHost(CANDIDATE_ROOT);
+  // Use the same resolution for the compiler and the equal-tree shortcut. In
+  // particular, "./x.mjs" can resolve to x.d.mts even when x.d.ts also exists.
+  const resolveLocal = (spec: string, containing: string) => {
+    const isBase = containing.startsWith(BASELINE_ROOT + '/');
+    const side = isBase ? baseSideHost : candSideHost;
+    if (isSelfImport(spec, opts.pkgName)) {
+      const subpath = spec === opts.pkgName ? './index' : '.' + spec.slice(opts.pkgName.length);
+      const anchor = (isBase ? BASELINE_ROOT : CANDIDATE_ROOT) + '/package.json';
+      return ts.resolveModuleName(subpath, anchor, compilerOptions, side);
+    }
+    const direct = ts.resolveModuleName(spec, containing, compilerOptions, side);
+    return direct.resolvedModule ? direct : resolveRelativeDtsFallback(spec, containing, side.fileExists);
+  };
+
+  // A declaration can be reachable from many entrypoints. Cache its outgoing
+  // edges, never a partially explored tree (a cycle can still reach a change).
+  const dependencyCache = new Map<string, DeclarationDeps>();
+  const getDependencies = (file: string): DeclarationDeps | undefined => {
+    const cached = dependencyCache.get(file);
+    if (cached) return cached;
+    const raw = readOriginalText(file);
+    if (raw === undefined) return undefined;
+    const sf = ts.createSourceFile(file, raw, ts.ScriptTarget.ESNext, false);
+    const deps = collectDependencies(sf, opts.pkgName, resolveLocal);
+    dependencyCache.set(file, deps);
+    return deps;
+  };
+
   const diskHost: ts.ModuleResolutionHost = {
     fileExists: (f) => existsSync(f) && isFile(f),
     readFile: (f) => readDiskText(f),
@@ -327,16 +355,13 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
         // candidate relative subtree is canonically identical to baseline (and self-contained):
         // aliasing it to baseline gives O(1) symbol identity and cuts memory/CPU dramatically.
         if ((spec.startsWith('./') || spec.startsWith('../')) && containingVirtualRoot && containingSideHost) {
-          const direct = ts.resolveModuleName(spec, posixContaining, compilerOptions, containingSideHost);
-          const resolved = direct.resolvedModule
-            ? direct
-            : resolveRelativeDtsFallback(spec, posixContaining, fileExists);
+          const resolved = resolveLocal(spec, posixContaining);
           if (isCand && !sccStubs && !hasAnyAmbient && resolved.resolvedModule) {
             const candTarget = normalizePosix(resolved.resolvedModule.resolvedFileName);
             if (candTarget.startsWith(`${CANDIDATE_ROOT}/`)) {
               const rel = candTarget.slice(CANDIDATE_ROOT.length + 1);
               const baseTarget = `${BASELINE_ROOT}/${rel}`;
-              if (fileExists(baseTarget) && isIdenticalCanonicalTreeFromDisk(baseTarget, candTarget, opts.pkgName, readOriginalText, fileExists, canonicalHashCache, treeIdenticalCache)) {
+              if (fileExists(baseTarget) && isIdenticalCanonicalTreeFromDisk(baseTarget, candTarget, readOriginalText, getDependencies, canonicalHashCache, treeIdenticalCache)) {
                 return {
                   resolvedModule: {
                     ...resolved.resolvedModule,
@@ -350,13 +375,8 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
         }
 
         // Self-package imports stay inside the same virtual root.
-        if (
-          containingVirtualRoot &&
-          containingSideHost &&
-          (spec === opts.pkgName || spec.startsWith(`${opts.pkgName}/`))
-        ) {
-          const subpath = spec === opts.pkgName ? './index' : `.${spec.slice(opts.pkgName.length)}`;
-          const direct = ts.resolveModuleName(subpath, `${containingVirtualRoot}/package.json`, compilerOptions, containingSideHost);
+        if (containingVirtualRoot && isSelfImport(spec, opts.pkgName)) {
+          const direct = resolveLocal(spec, posixContaining);
           if (direct.resolvedModule) return direct;
         }
 
@@ -394,9 +414,8 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
     return isIdenticalCanonicalTreeFromDisk(
       normalizePosix(baseVirtualFile),
       normalizePosix(candVirtualFile),
-      opts.pkgName,
       readOriginalText,
-      fileExists,
+      getDependencies,
       canonicalHashCache,
       treeIdenticalCache,
       true,
@@ -664,9 +683,8 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
 function isIdenticalCanonicalTreeFromDisk(
   baseVirtualFile: string,
   candVirtualFile: string,
-  pkgName: string,
   readOriginalText: (f: string) => string | undefined,
-  fileExists: (f: string) => boolean,
+  getDependencies: (file: string) => DeclarationDeps | undefined,
   hashCache: Map<string, string>,
   treeCache: Map<string, boolean>,
   allowSelfImport = false,
@@ -688,8 +706,8 @@ function isIdenticalCanonicalTreeFromDisk(
   };
 
   let identical = true;
-  while (queue.length > 0) {
-    const [bf, cf] = queue.shift()!;
+  for (let next = 0; next < queue.length; next++) {
+    const [bf, cf] = queue[next]!;
     const pairKey = `${bf}\0${cf}`;
     if (visited.has(pairKey)) continue;
     visited.add(pairKey);
@@ -701,22 +719,14 @@ function isIdenticalCanonicalTreeFromDisk(
       break;
     }
 
-    const bRaw = readOriginalText(bf);
-    const cRaw = readOriginalText(cf);
-    if (bRaw === undefined || cRaw === undefined) {
+    const base = getDependencies(bf);
+    const candidate = getDependencies(cf);
+    if (!base || !candidate || (!allowSelfImport && (base.selfImport || candidate.selfImport))) {
       identical = false;
       break;
     }
-
-    const bSf = ts.createSourceFile(bf, bRaw, ts.ScriptTarget.ESNext, true);
-    const cSf = ts.createSourceFile(cf, cRaw, ts.ScriptTarget.ESNext, true);
-    if (!allowSelfImport && (hasSelfPackageImport(bSf, pkgName) || hasSelfPackageImport(cSf, pkgName))) {
-      identical = false;
-      break;
-    }
-
-    const bDeps = collectLocalRelativeDeps(bf, bSf, fileExists);
-    const cDeps = collectLocalRelativeDeps(cf, cSf, fileExists);
+    const bDeps = base.files;
+    const cDeps = candidate.files;
     if (bDeps.length !== cDeps.length) {
       identical = false;
       break;
@@ -739,69 +749,55 @@ function isIdenticalCanonicalTreeFromDisk(
   return identical;
 }
 
-function hasSelfPackageImport(sf: ts.SourceFile, pkgName: string): boolean {
-  if (!pkgName) return false;
-  let found = false;
-  const visit = (node: ts.Node): void => {
-    if (found) return;
-    if (
-      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
-      node.moduleSpecifier &&
-      ts.isStringLiteral(node.moduleSpecifier)
-    ) {
-      const s = node.moduleSpecifier.text;
-      if (s === pkgName || s.startsWith(`${pkgName}/`)) {
-        found = true;
-        return;
-      }
-    }
-    if (
-      ts.isImportEqualsDeclaration(node) &&
-      ts.isExternalModuleReference(node.moduleReference) &&
-      ts.isStringLiteral(node.moduleReference.expression)
-    ) {
-      const s = node.moduleReference.expression.text;
-      if (s === pkgName || s.startsWith(`${pkgName}/`)) {
-        found = true;
-        return;
-      }
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(sf);
-  return found;
+type LocalResolver = (spec: string, containing: string) => ts.ResolvedModuleWithFailedLookupLocations;
+
+function moduleSpecifier(node: ts.Node): string | undefined {
+  if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+    const spec = node.moduleSpecifier;
+    if (spec && ts.isStringLiteral(spec)) return spec.text;
+  } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+    const expr = node.moduleReference.expression;
+    if (ts.isStringLiteral(expr)) return expr.text;
+  } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
+    const literal = node.argument.literal;
+    if (ts.isStringLiteral(literal)) return literal.text;
+  }
+  return undefined;
 }
 
-function collectLocalRelativeDeps(
-  virtualFile: string,
-  sf: ts.SourceFile,
-  fileExists: (f: string) => boolean,
-): string[] {
-  const specs: string[] = [];
+function isSelfImport(spec: string, pkgName: string): boolean {
+  return Boolean(pkgName) && (spec === pkgName || spec.startsWith(pkgName + '/'));
+}
+
+interface DeclarationDeps {
+  files: string[];
+  selfImport: boolean;
+}
+
+function collectDependencies(sf: ts.SourceFile, pkgName: string, resolveLocal: LocalResolver): DeclarationDeps {
+  let selfImport = false;
+  const specs = new Set<string>();
   for (const ref of sf.referencedFiles) {
     const r = ref.fileName;
-    if (r.startsWith('./') || r.startsWith('../') || !path.posix.isAbsolute(r)) {
-      specs.push(r.startsWith('.') ? r : `./${r}`);
-    }
+    if (!path.posix.isAbsolute(r)) specs.add(r.startsWith('.') ? r : './' + r);
   }
   const visit = (node: ts.Node): void => {
-    if (
-      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
-      node.moduleSpecifier &&
-      ts.isStringLiteral(node.moduleSpecifier)
-    ) {
-      const s = node.moduleSpecifier.text;
-      if (s.startsWith('./') || s.startsWith('../')) specs.push(s);
+    const spec = moduleSpecifier(node);
+    if (spec && isSelfImport(spec, pkgName)) {
+      selfImport = true;
+      specs.add(spec);
+    } else if (spec?.startsWith('./') || spec?.startsWith('../')) {
+      specs.add(spec);
     }
     ts.forEachChild(node, visit);
   };
   visit(sf);
   const resolved = new Set<string>();
   for (const spec of specs) {
-    const r = resolveRelativeDtsFallback(spec, virtualFile, fileExists).resolvedModule;
+    const r = resolveLocal(spec, sf.fileName).resolvedModule;
     if (r) resolved.add(r.resolvedFileName);
   }
-  return [...resolved].sort();
+  return { files: [...resolved].sort(), selfImport };
 }
 
 function resolveRelativeDtsFallback(

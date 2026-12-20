@@ -423,3 +423,50 @@ export declare function sibling(): ${sibling};
     });
   });
 });
+
+describe('declaration dependency and export regressions', () => {
+  it.each([
+    ['self import', 'export declare function read(): import("sample-lib/dist/model").Model;'],
+    ['import type expression', 'export declare function read(): import("./model.js").Model;'],
+    ['import equals', 'import M = require("./model.js"); export declare function read(): M.Model;'],
+    ['explicit declaration', 'export type { Model } from "./model.d.ts";'],
+  ])('detects a changed dependency reached through %s', (_kind, source) => {
+    const files = (type: string) => ({
+      'dist/index.d.ts': source,
+      'dist/model.d.ts': 'export interface Model { id: ' + type + ' }',
+    });
+    const { baseDir, candDir } = makePkgPair(files('string'), files('number'));
+    const res = checkPackages(baseDir, candDir, 'base', 'candidate');
+    expect(res.stats.majorCount).toBeGreaterThan(0);
+  });
+
+  it('tracks the .mjs target when a sibling .d.ts also exists', () => {
+    const files = (type: string) => ({
+      'dist/index.d.ts': 'export { read } from "./impl.mjs";',
+      'dist/impl.d.ts': 'export declare function read(): string;',
+      'dist/impl.d.mts': 'export declare function read(): ' + type + ';',
+    });
+    const { baseDir, candDir } = makePkgPair(files('string'), files('number'));
+    expect(checkPackages(baseDir, candDir, 'base', 'candidate').recommendedBump).toBe('major');
+  });
+
+  it.each(['export type { Client }', 'export { type Client }'])('detects a lost runtime export via %s', (clause) => {
+    const files = (prefix: string) => ({
+      'dist/index.d.ts': prefix + ' from "./client.js";',
+      'dist/client.d.ts': 'export declare class Client { send(): void; }',
+    });
+    const { baseDir, candDir } = makePkgPair(files('export { Client }'), files(clause));
+    const res = checkPackages(baseDir, candDir, 'base', 'candidate');
+    expect(res.changes).toContainEqual(expect.objectContaining({ symbol: 'Client', code: 'export/value-removed' }));
+  });
+
+  it('preserves late enum and class changes in a large declaration bundle', () => {
+    const bundle = Array.from({ length: 600 }, (_, i) => 'export declare const item' + i + ': number;').join('\n');
+    const res = runDiff(
+      bundle + '\nexport declare enum E { A, B }\nexport declare class C {}',
+      bundle + '\nexport declare enum E { A }\nexport declare abstract class C {}',
+    );
+    expect(res.stats.exportsCompared).toBe(602);
+    expect(res.changes.map(c => c.code)).toEqual(expect.arrayContaining(['enum/member-removed', 'class/became-abstract']));
+  });
+});

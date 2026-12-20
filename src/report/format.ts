@@ -1,5 +1,14 @@
 import type { ApiChange, CheckResult } from '../core/types.js';
 
+const NO_EXPORTS = 'No exports were compared. Check declaration entrypoints before relying on the result.';
+
+function warningPreview(warnings: string[]): string[] {
+  const preview = warnings.slice(0, 20);
+  const remaining = warnings.length - preview.length;
+  if (remaining > 0) preview.push(`${remaining} more warnings. Use --format json for the complete list.`);
+  return preview;
+}
+
 export function formatTerminal(result: CheckResult): string {
   const lines: string[] = [];
   const verdict = result.ok ? 'PASS' : 'FAIL';
@@ -40,7 +49,9 @@ export function formatTerminal(result: CheckResult): string {
     }
   }
 
-  if (majors.length === 0 && minors.length === 0) {
+  if (result.stats.exportsCompared === 0) {
+    lines.push('', NO_EXPORTS);
+  } else if (majors.length === 0 && minors.length === 0) {
     lines.push('');
     lines.push('No public API or manifest changes detected.');
   }
@@ -48,7 +59,7 @@ export function formatTerminal(result: CheckResult): string {
   if (result.warnings.length > 0) {
     lines.push('');
     lines.push(`Warnings (${result.warnings.length}):`);
-    for (const w of result.warnings) {
+    for (const w of warningPreview(result.warnings)) {
       lines.push(`  - ${w}`);
     }
   }
@@ -85,6 +96,8 @@ export function formatMarkdown(result: CheckResult): string {
   lines.push(`| Compatible additions | ${minors.length} |`);
   lines.push(`| Entrypoints / Exports | ${result.stats.entrypointsCompared} / ${result.stats.exportsCompared} |`);
 
+  if (result.stats.exportsCompared === 0) lines.push('', NO_EXPORTS);
+
   if (majors.length > 0) {
     lines.push('');
     lines.push('### Breaking changes');
@@ -110,7 +123,7 @@ export function formatMarkdown(result: CheckResult): string {
     lines.push('');
     lines.push('### Warnings');
     lines.push('');
-    for (const w of result.warnings) {
+    for (const w of warningPreview(result.warnings)) {
       lines.push(`- ${w}`);
     }
   }

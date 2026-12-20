@@ -319,6 +319,26 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
   const candSym = resolveAlias(checker, input.candSym);
   const changes: ApiChange[] = [];
 
+  // The two aliases can point to the same class even after callers lose the
+  // ability to import it as a value. Check the public path before sharing it.
+  const baseHasValue = hasValueFlag(baseSym) && !isTypeOnlyAlias(checker, input.baseSym);
+  const candHasValue = hasValueFlag(candSym) && !isTypeOnlyAlias(checker, input.candSym);
+  if (baseHasValue && !candHasValue) {
+    changes.push({
+      id: `export/value-removed:${subpath}:${exportName}`,
+      severity: 'major',
+      category: 'export',
+      subpath,
+      symbol: exportName,
+      code: 'export/value-removed',
+      message: `Export "${exportName}" changed from a runtime value to type-only.`,
+      proof: buildValueUseProof(importSpec, exportName),
+      baselineLocation: baseLoc,
+      candidateLocation: candLoc,
+    });
+    return changes;
+  }
+
   // O(1) short-circuit when identical-subtree aliasing resolved both symbols to the exact same symbol,
   // or when both symbols come from corresponding canonically identical declaration subtrees.
   if (baseSym === candSym) {
@@ -354,28 +374,10 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
     return compareSccClassPair(rawDual, dual, subpath, importSpec, exportName, baseSym, candSym, baseLoc, candLoc);
   }
 
-  const baseHasValue = hasValueFlag(baseSym);
-  const candHasValue = hasValueFlag(candSym);
   const baseHasType = hasTypeFlag(baseSym);
   const candHasType = hasTypeFlag(candSym);
 
   // Detect kind downgrades first.
-  if (baseHasValue && !candHasValue) {
-    changes.push({
-      id: `export/value-removed:${subpath}:${exportName}`,
-      severity: 'major',
-      category: 'export',
-      subpath,
-      symbol: exportName,
-      code: 'export/value-removed',
-      message: `Export "${exportName}" changed from a runtime value to type-only.`,
-      proof: buildValueUseProof(importSpec, exportName),
-      baselineLocation: baseLoc,
-      candidateLocation: candLoc,
-    });
-    return changes;
-  }
-
   if (baseHasType && !candHasType) {
     changes.push({
       id: `export/type-removed:${subpath}:${exportName}`,
@@ -1551,6 +1553,18 @@ function resolveAlias(checker: ts.TypeChecker, sym: ts.Symbol): ts.Symbol {
   return sym;
 }
 
+function isTypeOnlyAlias(checker: ts.TypeChecker, symbol: ts.Symbol): boolean {
+  if (!(symbol.flags & ts.SymbolFlags.Alias)) return false;
+  const seen = new Set<ts.Symbol>();
+  let current: ts.Symbol | undefined = symbol;
+  while (current && (current.flags & ts.SymbolFlags.Alias) && !seen.has(current)) {
+    if (current.declarations?.some(ts.isTypeOnlyImportOrExportDeclaration)) return true;
+    seen.add(current);
+    current = checker.getImmediateAliasedSymbol(current);
+  }
+  return false;
+}
+
 function hasValueFlag(sym: ts.Symbol): boolean {
   return Boolean(
     sym.flags &
@@ -1609,13 +1623,22 @@ function findAddedOptionalProperties(oldType: ts.Type, newType: ts.Type): string
   return added;
 }
 
+// Metadata comes from the original text, before nominal types are normalized.
+// Key by SourceFile identity so separate comparisons and package sides never share it.
+const enumMetadata = new WeakMap<ts.SourceFile, Map<string, EnumMetadata>>();
+const classMetadata = new WeakMap<ts.SourceFile, Map<string, ClassMetadata>>();
+
 function lookupEnumMetadata(sym: ts.Symbol, dual: DualProgram): EnumMetadata | undefined {
   const decl = sym.declarations?.find((d) => ts.isEnumDeclaration(d)) ?? sym.declarations?.[0];
   if (!decl) return undefined;
   const sf = decl.getSourceFile();
-  const original = dual.readOriginalText(sf.fileName);
-  if (!original) return undefined;
-  const enums = extractEnumMetadata(sf.fileName, original);
+  let enums = enumMetadata.get(sf);
+  if (!enums) {
+    const original = dual.readOriginalText(sf.fileName);
+    if (!original) return undefined;
+    enums = extractEnumMetadata(sf.fileName, original);
+    enumMetadata.set(sf, enums);
+  }
   return enums.get(sym.getName());
 }
 
@@ -1624,9 +1647,13 @@ function lookupClassMetadata(sym: ts.Symbol, dual: DualProgram): ClassMetadata |
   const decl = sym.declarations?.find((d) => ts.isClassDeclaration(d)) ?? sym.declarations?.[0];
   if (!decl) return undefined;
   const sf = decl.getSourceFile();
-  const original = dual.readOriginalText(sf.fileName);
-  if (!original) return undefined;
-  const classes = extractClassMetadata(sf.fileName, original);
+  let classes = classMetadata.get(sf);
+  if (!classes) {
+    const original = dual.readOriginalText(sf.fileName);
+    if (!original) return undefined;
+    classes = extractClassMetadata(sf.fileName, original);
+    classMetadata.set(sf, classes);
+  }
   return classes.get(sym.getName());
 }
 
