@@ -8,16 +8,16 @@ Think **`cargo-semver-checks` for TypeScript and npm**. `typebreak` loads both y
 
 ```bash
 # Compare the current built package against its latest published npm version
-npx typebreak check
+npx @veillelabs/typebreak check
 
 # Compare against an explicit npm version, tarball, git ref, or directory
-npx typebreak check --baseline npm:my-lib@1.2.0
-npx typebreak check --baseline ./my-lib-1.2.0.tgz
-npx typebreak check --baseline git:v1.2.0
-npx typebreak check ./packages/core --baseline ../baseline-core
+npx @veillelabs/typebreak check --baseline npm:my-lib@1.2.0
+npx @veillelabs/typebreak check --baseline ./my-lib-1.2.0.tgz
+npx @veillelabs/typebreak check --baseline git:v1.2.0
+npx @veillelabs/typebreak check ./packages/core --baseline ../baseline-core
 
 # Enforce an expected SemVer bump and emit a PR-ready Markdown report
-npx typebreak check --expect minor --format markdown
+npx @veillelabs/typebreak check --expect minor --format markdown
 ```
 
 ## CLI Flags
@@ -49,7 +49,7 @@ jobs:
         with:
           node-version: 22
       - run: npm ci && npm run build
-      - run: npx typebreak check --baseline npm:${{ vars.PACKAGE_NAME }}@latest --format markdown
+      - run: npx @veillelabs/typebreak check --baseline npm:${{ vars.PACKAGE_NAME }}@latest --format markdown
 ```
 
 ## What It Checks

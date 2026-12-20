@@ -319,7 +319,7 @@ export function diffManifests(
         symbol: pattern,
         code: 'manifest/subpath-removed',
         message: `Removed wildcard export pattern "${pattern}" from package.json exports.`,
-        proof: `import * as mod from "${candidate.name ?? 'pkg'}/${pattern.replace(/^\.\//, '').replace('*', 'example')}";`,
+        proof: `import * as mod from "${candidate.name ?? 'pkg'}/${pattern.replace(/^\.\//, '').replaceAll('*', 'example')}";`,
       });
     }
   }
