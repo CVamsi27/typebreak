@@ -1,0 +1,57 @@
+{
+  "name": "@veillelabs/typebreak",
+  "version": "0.1.0",
+  "description": "Zero-config, TypeScript-compiler-backed public API breaking-change and SemVer gate for TypeScript and npm libraries.",
+  "homepage": "https://github.com/CVamsi27/typebreak#readme",
+  "bugs": {
+    "url": "https://github.com/CVamsi27/typebreak/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CVamsi27/typebreak.git"
+  },
+  "type": "module",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "bin": {
+    "typebreak": "./dist/cli/main.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "docs"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && chmod +x dist/cli/main.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run test:unit && npm run test:integration",
+    "test:unit": "vitest run test/unit",
+    "test:integration": "npm run build && vitest run test/integration",
+    "smoke": "npm run build && node scripts/smoke.mjs",
+    "prepack": "npm run build"
+  },
+  "keywords": [
+    "typescript",
+    "semver",
+    "breaking-change",
+    "api-diff",
+    "dts",
+    "declaration",
+    "npm",
+    "ci",
+    "type-checker"
+  ],
+  "dependencies": {
+    "typescript": "^5.9.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "vitest": "^5.1.2"
+  }
+}
