@@ -22,6 +22,29 @@ afterEach(() => {
 });
 
 describe('manifest entrypoint extraction & diffing', () => {
+  it('does not expose an unexported index when no compiler condition matches', () => {
+    const dir = makePkg({ 'index.d.ts': '', 'future.d.ts': '' });
+    expect(extractEntrypoints(dir, { exports: { 'types@>=99': './future.d.ts' } })).toEqual([]);
+  });
+
+  it('respects type condition order, compiler ranges and nested import conditions', () => {
+    const dir = makePkg({ 'future.d.ts': '', 'legacy.d.ts': '', 'utils.d.ts': '' });
+    const eps = extractEntrypoints(dir, {
+      exports: {
+        './future': { 'types@>=99': './future.d.ts', types: './legacy.d.ts' },
+        './nested': { import: { 'types@>=5.5 <99': './utils.d.ts', types: './legacy.d.ts' } },
+        './ordered': { types: './utils.d.ts', 'types@>=5.5': './legacy.d.ts' },
+        './require': { require: { 'types@>=5.5': './utils.d.ts', types: './legacy.d.ts' } },
+      },
+    });
+    expect(eps.map((e) => [e.subpath, e.typesPath])).toEqual([
+      ['./future', 'legacy.d.ts'],
+      ['./nested', 'utils.d.ts'],
+      ['./ordered', 'utils.d.ts'],
+      ['./require', 'utils.d.ts'],
+    ]);
+  });
+
   it('extracts entrypoints from conditional exports and sibling declarations', () => {
     const dir = makePkg({
       'dist/index.d.ts': 'export declare const a: number;\n',

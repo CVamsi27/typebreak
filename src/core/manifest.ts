@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
+import ts from 'typescript';
 import { compareMin, isRangeTightened, parseMinVersion } from './semver.js';
 import type { ApiChange, EntrypointSpec, PackageManifest, PackageSnapshot } from './types.js';
 
@@ -51,6 +52,7 @@ interface SubpathMapInfo {
 
 interface SubpathEntry {
   subpath: string;
+  versionedTypes?: boolean;
   conditions: Set<string>;
   explicitTypes: string[];
   jsTargets: string[];
@@ -138,6 +140,11 @@ function collectConditionTree(
 ): void {
   for (const [key, value] of Object.entries(obj)) {
     if (value === null || value === undefined) continue;
+    if (key.startsWith('types@')) {
+      entry.versionedTypes = true;
+      entry.conditions.add('types');
+      continue;
+    }
     const nextConditions = [...activeConditions, key];
     if (TRACKED_EXPORT_CONDITIONS.has(key)) {
       entry.conditions.add(key);
@@ -171,6 +178,28 @@ function collectConditionTree(
   }
 }
 
+// Let the installed compiler interpret types@ ranges and condition order. Mount
+// only this package so an unresolved import cannot fall through to a local install.
+function resolveVersionedTypes(root: string, manifest: PackageManifest, subpath: string): string | undefined {
+  const prefix = '/node_modules/pkg/';
+  const host: ts.ModuleResolutionHost = {
+    fileExists(file) {
+      return file === prefix + 'package.json' ||
+        (file.startsWith(prefix) && Boolean(resolveExistingFile(root, file.slice(prefix.length))));
+    },
+    readFile: file => file === prefix + 'package.json' ? JSON.stringify(manifest) : undefined,
+  };
+  for (const mode of [ts.ModuleKind.ESNext, ts.ModuleKind.CommonJS] as const) {
+    const { resolvedModule } = ts.resolveModuleName(
+      'pkg' + subpath.slice(1), '/consumer.ts', { moduleResolution: ts.ModuleResolutionKind.NodeNext },
+      host, undefined, undefined, mode,
+    );
+    const file = resolvedModule?.resolvedFileName;
+    if (file?.startsWith(prefix) && isDeclarationPath(file)) return file.slice(prefix.length);
+  }
+  return undefined;
+}
+
 export function extractEntrypoints(root: string, manifest: PackageManifest): EntrypointSpec[] {
   const { subpaths } = parseExportsMap(manifest);
   const results: EntrypointSpec[] = [];
@@ -187,6 +216,11 @@ export function extractEntrypoints(root: string, manifest: PackageManifest): Ent
   for (const entry of subpaths.values()) {
     // Skip non-code entries like ./package.json or CSS files
     if (entry.subpath === './package.json') continue;
+    if (entry.versionedTypes) {
+      const selected = resolveVersionedTypes(root, manifest, entry.subpath);
+      if (selected) pushUnique(entry.subpath, [...entry.conditions], selected);
+      continue;
+    }
     let foundAny = false;
     for (const explicit of entry.explicitTypes) {
       const resolved = resolveExistingFile(root, explicit);
@@ -213,7 +247,7 @@ export function extractEntrypoints(root: string, manifest: PackageManifest): Ent
     }
   }
 
-  if (results.length === 0) {
+  if (results.length === 0 && ![...subpaths.values()].some(entry => entry.versionedTypes)) {
     const topTypes = resolveTopLevelTypes(root, manifest);
     if (topTypes) {
       results.push({ subpath: '.', conditions: ['default'], typesPath: toPosixRel(topTypes) });

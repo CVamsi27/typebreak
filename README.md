@@ -35,6 +35,8 @@ Exit codes: `0` pass, `1` policy violation, `2` usage or runtime error.
 
 Check the export count and warnings before relying on a pass. A package without usable declarations can still pass the manifest checks. Terminal and Markdown reports preview up to 20 warnings. Use `--format json` to retain every warning in `result.warnings`.
 
+For versioned export conditions such as `"types@>=5.5"`, Typebreak uses its installed TypeScript compiler to select declarations in package order. It tries the import path first and falls back to require if it finds no declaration. A single run checks one compiler version and one declaration per subpath.
+
 A re-export that changes from `export { Client }` to `export type { Client }` breaks consumers that instantiate the class. Typebreak checks the public alias as well as the underlying declaration, including dependencies referenced by `import("./model.js").Model` and `import M = require("./model.js")`.
 
 ## GitHub Actions

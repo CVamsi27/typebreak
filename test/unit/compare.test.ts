@@ -49,6 +49,25 @@ afterEach(() => {
 
 describe('compiler-backed comparison matrix', () => {
   describe('breaking changes (MAJOR)', () => {
+    it('finds removals behind a versioned types condition even when the fallback sorts first', () => {
+      const common = {
+        'package.json': JSON.stringify({
+          name: 'sample-lib',
+          exports: { './utils': { 'types@>=5.5': './utils.d.ts', types: './legacy.d.ts' } },
+        }),
+        'legacy.d.ts': 'declare const unsupported: never;',
+      };
+      const { baseDir, candDir } = makePkgPair(
+        { ...common, 'utils.d.ts': 'export declare const removed: number;' },
+        { ...common, 'utils.d.ts': 'export {};' },
+      );
+      const result = checkPackages(baseDir, candDir, baseDir, candDir);
+      expect(result.changes).toContainEqual(expect.objectContaining({
+        code: 'export/removed', symbol: 'removed', subpath: './utils',
+      }));
+      expect(result.warnings).toEqual([]);
+    });
+
     it('catches removed export with consumer import proof', () => {
       const res = runDiff(
         'export declare function greet(name: string): string;\nexport declare const keep: number;\n',
