@@ -14,6 +14,9 @@ import { normalizeDeclarationSource } from './normalize.js';
 export const BASELINE_ROOT = '/__typebreak_baseline__';
 export const CANDIDATE_ROOT = '/__typebreak_candidate__';
 export const CHECK_FILE = '/__typebreak_check__.ts';
+export const BASE_ALIAS_PLACEHOLDER = '__TB_BASE_ALIAS__';
+const AMBIENT_BASE_PREFIX = '__tb_ambient_base__';
+const AMBIENT_CAND_PREFIX = '__tb_ambient_cand__';
 
 const require = createRequire(import.meta.url);
 const TS_LIB_DIR = path.dirname(require.resolve('typescript'));
@@ -30,17 +33,27 @@ export interface DualProgram {
   readOriginalText(virtualPath: string): string | undefined;
   hasIdenticalCanonicalFile(baseVirtualFile: string, candVirtualFile: string): boolean;
   hasIdenticalCanonicalTree(baseVirtualFile: string, candVirtualFile: string): boolean;
+  hasAmbientModules(): boolean;
+  getAmbientModuleSpec(virtualFile: string, moduleSpec: string): string | undefined;
   isDeclarationCanonicallyEqual(baseSym: ts.Symbol, candSym: ts.Symbol): boolean;
   getSccClassNames(virtualFile: string): Set<string>;
   getStubbedProgram(): DualProgram | null;
   diagnoseAssignability(snippet: string): string[];
-  diagnoseBatch(queries: DiagnosticQuery[]): Map<string, string[]>;
+  diagnoseBatch(queries: DiagnosticQuery[]): DiagnoseBatchResult;
+}
+
+export interface DiagnoseBatchResult {
+  diagnostics: Map<string, string[]>;
+  skippedIds: Set<string>;
+  depthLimitedIds: Set<string>;
 }
 
 export interface DiagnosticQuery {
   id: string;
   baseFile: string;
   candFile: string;
+  baseAmbientSpec?: string;
+  candAmbientSpec?: string;
   exportName: string;
   kind: 'value' | 'type' | 'generic';
   direction: 'candToBase' | 'baseToCand';
@@ -64,6 +77,7 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
   const normalizedCache = new Map<string, string>();
   const originalCache = new Map<string, string>();
   const canonicalHashCache = new Map<string, string>();
+  const treeIdenticalCache = new Map<string, boolean>();
   const sccCache = new Map<string, Set<string>>();
   const virtualFileMap = new Map<string, string>();
   const sccStubs = opts.sccStubs;
@@ -104,6 +118,18 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
     return text;
   };
 
+  const ambientNamesBase = detectAmbientModuleNames(
+    opts.baseFiles.map(toVirtualBaseline),
+    opts.pkgName,
+    readOriginalText,
+  );
+  const ambientNamesCand = detectAmbientModuleNames(
+    opts.candFiles.map(toVirtualCandidate),
+    opts.pkgName,
+    readOriginalText,
+  );
+  const hasAnyAmbient = ambientNamesBase.size > 0 || ambientNamesCand.size > 0;
+
   const readVirtualText = (fileName: string): string | undefined => {
     const posix = normalizePosix(fileName);
     const injected = virtualFileMap.get(posix);
@@ -118,6 +144,13 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
       if (raw === undefined) return undefined;
       const shouldNormalize = isDeclarationFile(posix);
       let processed = shouldNormalize ? normalizeDeclarationSource(posix, raw) : raw;
+      if (shouldNormalize) {
+        if (posix.startsWith(`${BASELINE_ROOT}/`) && ambientNamesBase.size > 0) {
+          processed = rewriteAmbientModuleNames(posix, processed, ambientNamesBase, AMBIENT_BASE_PREFIX);
+        } else if (posix.startsWith(`${CANDIDATE_ROOT}/`) && ambientNamesCand.size > 0) {
+          processed = rewriteAmbientModuleNames(posix, processed, ambientNamesCand, AMBIENT_CAND_PREFIX);
+        }
+      }
       const stubSet = sccStubs?.get(posix);
       if (stubSet && stubSet.size > 0) {
         processed = stubSccClassBodies(posix, processed, stubSet);
@@ -273,6 +306,11 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
       return moduleLiterals.map((lit) => {
         const spec = lit.text;
 
+        // Side-scoped ambient module declarations resolve globally inside the TS program.
+        if (spec.startsWith(AMBIENT_BASE_PREFIX) || spec.startsWith(AMBIENT_CAND_PREFIX)) {
+          return { resolvedModule: undefined };
+        }
+
         // Direct virtual imports from our synthetic diagnostic check file.
         if (spec.startsWith(`${BASELINE_ROOT}/`)) {
           const direct = ts.resolveModuleName(spec, CHECK_FILE, compilerOptions, baseSideHost);
@@ -285,12 +323,30 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
           return resolveRelativeDtsFallback(spec, CHECK_FILE, fileExists);
         }
 
-        // Relative imports stay strictly inside the containing virtual root.
+        // Relative imports stay strictly inside the containing virtual root, except when a
+        // candidate relative subtree is canonically identical to baseline (and self-contained):
+        // aliasing it to baseline gives O(1) symbol identity and cuts memory/CPU dramatically.
         if ((spec.startsWith('./') || spec.startsWith('../')) && containingVirtualRoot && containingSideHost) {
           const direct = ts.resolveModuleName(spec, posixContaining, compilerOptions, containingSideHost);
-          if (direct.resolvedModule) return direct;
-          // Fallback: resolve explicit extensionless/ESM paths with `.d.ts`/`.d.mts`/`.d.cts`
-          return resolveRelativeDtsFallback(spec, posixContaining, fileExists);
+          const resolved = direct.resolvedModule
+            ? direct
+            : resolveRelativeDtsFallback(spec, posixContaining, fileExists);
+          if (isCand && !sccStubs && !hasAnyAmbient && resolved.resolvedModule) {
+            const candTarget = normalizePosix(resolved.resolvedModule.resolvedFileName);
+            if (candTarget.startsWith(`${CANDIDATE_ROOT}/`)) {
+              const rel = candTarget.slice(CANDIDATE_ROOT.length + 1);
+              const baseTarget = `${BASELINE_ROOT}/${rel}`;
+              if (fileExists(baseTarget) && isIdenticalCanonicalTreeFromDisk(baseTarget, candTarget, opts.pkgName, readOriginalText, fileExists, canonicalHashCache, treeIdenticalCache)) {
+                return {
+                  resolvedModule: {
+                    ...resolved.resolvedModule,
+                    resolvedFileName: baseTarget,
+                  },
+                };
+              }
+            }
+          }
+          return resolved;
         }
 
         // Self-package imports stay inside the same virtual root.
@@ -335,35 +391,30 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
   };
 
   const hasIdenticalCanonicalTree = (baseVirtualFile: string, candVirtualFile: string): boolean => {
-    const visited = new Set<string>();
-    const queue: Array<[string, string]> = [[normalizePosix(baseVirtualFile), normalizePosix(candVirtualFile)]];
-
-    while (queue.length > 0) {
-      const [bf, cf] = queue.shift()!;
-      const pairKey = `${bf}\0${cf}`;
-      if (visited.has(pairKey)) continue;
-      visited.add(pairKey);
-
-      if (!hasIdenticalCanonicalFile(bf, cf)) return false;
-
-      const bSf = currentProgram.getSourceFile(bf);
-      const cSf = currentProgram.getSourceFile(cf);
-      if (!bSf || !cSf) return false;
-
-      const bDeps = collectLocalRelativeDeps(bf, bSf, fileExists);
-      const cDeps = collectLocalRelativeDeps(cf, cSf, fileExists);
-      if (bDeps.length !== cDeps.length) return false;
-      for (let i = 0; i < bDeps.length; i++) {
-        const bDep = bDeps[i]!;
-        const cDep = cDeps[i]!;
-        const bRel = path.posix.relative(path.posix.dirname(bf), bDep);
-        const cRel = path.posix.relative(path.posix.dirname(cf), cDep);
-        if (bRel !== cRel) return false;
-        queue.push([bDep, cDep]);
-      }
-    }
-    return true;
+    return isIdenticalCanonicalTreeFromDisk(
+      normalizePosix(baseVirtualFile),
+      normalizePosix(candVirtualFile),
+      opts.pkgName,
+      readOriginalText,
+      fileExists,
+      canonicalHashCache,
+      treeIdenticalCache,
+      true,
+    );
   };
+
+  const getAmbientModuleSpec = (virtualFile: string, moduleSpec: string): string | undefined => {
+    const posix = normalizePosix(virtualFile);
+    if (posix.startsWith(`${BASELINE_ROOT}/`) && ambientNamesBase.has(moduleSpec)) {
+      return `${AMBIENT_BASE_PREFIX}${moduleSpec}`;
+    }
+    if (posix.startsWith(`${CANDIDATE_ROOT}/`) && ambientNamesCand.has(moduleSpec)) {
+      return `${AMBIENT_CAND_PREFIX}${moduleSpec}`;
+    }
+    return undefined;
+  };
+
+  const hasAmbientModules = (): boolean => hasAnyAmbient;
 
   const isDeclarationCanonicallyEqual = (baseSym: ts.Symbol, candSym: ts.Symbol): boolean => {
     const bDecl = baseSym.valueDeclaration ?? baseSym.declarations?.[0];
@@ -454,6 +505,9 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
       if (!sf) return [];
       const diags = checkProgram.getSemanticDiagnostics(sf);
       return diags.map((d) => sanitizeDiagnostic(ts.flattenDiagnosticMessageText(d.messageText, '\n')));
+    } catch (err) {
+      if (err instanceof RangeError) return [];
+      throw err;
     } finally {
       virtualFileMap.delete(CHECK_FILE);
     }
@@ -464,19 +518,24 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
    * source file and ONE incremental `ts.Program`, avoiding repeated program
    * construction and OOM on large generic-heavy libraries like Zod.
    */
-  const diagnoseBatch = (queries: DiagnosticQuery[]): Map<string, string[]> => {
-    const result = new Map<string, string[]>();
-    if (queries.length === 0) return result;
+  const diagnoseBatch = (queries: DiagnosticQuery[]): DiagnoseBatchResult => {
+    const diagnostics = new Map<string, string[]>();
+    const skippedIds = new Set<string>();
+    const depthLimitedIds = new Set<string>();
+    if (queries.length === 0) return { diagnostics, skippedIds, depthLimitedIds };
 
     // Collect unique virtual file imports and assign stable aliases.
     const fileAlias = new Map<string, string>();
     const importLines: string[] = [];
-    const getFileAlias = (virtualFile: string): string => {
-      const existing = fileAlias.get(virtualFile);
+    const getFileAlias = (virtualFile: string, ambientModuleSpec?: string): string => {
+      const key = ambientModuleSpec ? `ambient:${ambientModuleSpec}` : virtualFile;
+      const existing = fileAlias.get(key);
       if (existing) return existing;
       const alias = `__TB_Mod_${fileAlias.size}`;
-      fileAlias.set(virtualFile, alias);
-      const spec = virtualFile.replace(/\.d\.mts$/, '.mjs').replace(/\.d\.cts$/, '.cjs').replace(/\.d\.ts$/, '');
+      fileAlias.set(key, alias);
+      const spec =
+        ambientModuleSpec ??
+        virtualFile.replace(/\.d\.mts$/, '.mjs').replace(/\.d\.cts$/, '.cjs').replace(/\.d\.ts$/, '');
       importLines.push(`import type * as ${alias}_T from ${JSON.stringify(spec)};`);
       importLines.push(`import * as ${alias}_V from ${JSON.stringify(spec)};`);
       return alias;
@@ -489,11 +548,11 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
     for (let i = 0; i < queries.length; i++) {
       const q = queries[i]!;
       if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(q.exportName)) continue;
-      const bAlias = getFileAlias(q.baseFile);
-      const cAlias = getFileAlias(q.candFile);
+      const bAlias = getFileAlias(q.baseFile, q.baseAmbientSpec);
+      const cAlias = getFileAlias(q.candFile, q.candAmbientSpec);
       const prop = `.${q.exportName}`;
       bodyLineToQueryId.set(bodyLines.length, q.id);
-      result.set(q.id, []);
+      diagnostics.set(q.id, []);
 
       if (q.kind === 'value') {
         const bRef = `${bAlias}_V${prop}`;
@@ -514,40 +573,70 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
       } else {
         const bRef = `${bAlias}_T${prop}`;
         const cRef = `${cAlias}_T${prop}`;
-        const header = (q.paramsHeader ?? []).join(', ');
+        const header = (q.paramsHeader ?? [])
+          .map((p) => p.replaceAll(BASE_ALIAS_PLACEHOLDER, `${bAlias}_T`))
+          .join(', ');
         const args = (q.argNames ?? []).join(', ');
+        const tParams = header ? `<${header}>` : '';
         bodyLines.push(
           q.direction === 'candToBase'
-            ? `type __tb_g_${i}<${header}> = __TB_Assert<${cRef}<${args}>, ${bRef}<${args}>>;`
-            : `type __tb_g_${i}<${header}> = __TB_Assert<${bRef}<${args}>, ${cRef}<${args}>>;`,
+            ? `const __tb_g_${i} = ${tParams}(x: ${cRef}<${args}>): ${bRef}<${args}> => x;`
+            : `const __tb_g_${i} = ${tParams}(x: ${bRef}<${args}>): ${cRef}<${args}> => x;`,
         );
       }
     }
 
-    if (bodyLines.length === 0) return result;
-    const headerLines = [...importLines, 'type __TB_Assert<T extends U, U> = true;'];
+    if (bodyLines.length === 0) return { diagnostics, skippedIds, depthLimitedIds };
+    const headerLines = [...importLines];
     const headerLineCount = headerLines.length;
     const snippet = [...headerLines, ...bodyLines].join('\n');
+    let hitRangeError = false;
     virtualFileMap.set(CHECK_FILE, snippet);
     try {
       const checkProgram = ts.createProgram([...rootNames, CHECK_FILE], compilerOptions, host, currentProgram);
       const sf = checkProgram.getSourceFile(CHECK_FILE);
-      if (!sf) return result;
+      if (!sf) return { diagnostics, skippedIds, depthLimitedIds };
       const diags = checkProgram.getSemanticDiagnostics(sf);
       for (const d of diags) {
         if (d.start === undefined) continue;
         const { line } = sf.getLineAndCharacterOfPosition(d.start);
         const qid = bodyLineToQueryId.get(line - headerLineCount);
         if (!qid) continue;
-        const bucket = result.get(qid);
+        if (d.code === 2321) {
+          depthLimitedIds.add(qid);
+          continue;
+        }
+        const bucket = diagnostics.get(qid);
         if (bucket) {
           bucket.push(sanitizeDiagnostic(ts.flattenDiagnosticMessageText(d.messageText, '\n')));
         }
       }
-      return result;
+    } catch (err) {
+      if (err instanceof RangeError) {
+        hitRangeError = true;
+      } else {
+        throw err;
+      }
     } finally {
       virtualFileMap.delete(CHECK_FILE);
     }
+
+    if (hitRangeError) {
+      if (queries.length <= 1) {
+        skippedIds.add(queries[0]!.id);
+        return { diagnostics, skippedIds, depthLimitedIds };
+      }
+      const mid = Math.floor(queries.length / 2);
+      const left = diagnoseBatch(queries.slice(0, mid));
+      const right = diagnoseBatch(queries.slice(mid));
+      for (const part of [left, right]) {
+        for (const [k, v] of part.diagnostics) diagnostics.set(k, v);
+        for (const id of part.skippedIds) skippedIds.add(id);
+        for (const id of part.depthLimitedIds) depthLimitedIds.add(id);
+      }
+    }
+
+    return { diagnostics, skippedIds, depthLimitedIds };
   };
 
   return {
@@ -562,6 +651,8 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
     readOriginalText,
     hasIdenticalCanonicalFile,
     hasIdenticalCanonicalTree,
+    hasAmbientModules,
+    getAmbientModuleSpec,
     isDeclarationCanonicallyEqual,
     getSccClassNames,
     getStubbedProgram,
@@ -570,12 +661,129 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
   };
 }
 
+function isIdenticalCanonicalTreeFromDisk(
+  baseVirtualFile: string,
+  candVirtualFile: string,
+  pkgName: string,
+  readOriginalText: (f: string) => string | undefined,
+  fileExists: (f: string) => boolean,
+  hashCache: Map<string, string>,
+  treeCache: Map<string, boolean>,
+  allowSelfImport = false,
+): boolean {
+  const rootKey = `${allowSelfImport ? '1' : '0'}\0${baseVirtualFile}\0${candVirtualFile}`;
+  const cached = treeCache.get(rootKey);
+  if (cached !== undefined) return cached;
+
+  const visited = new Set<string>();
+  const queue: Array<[string, string]> = [[baseVirtualFile, candVirtualFile]];
+  const getHash = (vf: string): string | undefined => {
+    const existing = hashCache.get(vf);
+    if (existing !== undefined) return existing;
+    const raw = readOriginalText(vf);
+    if (raw === undefined) return undefined;
+    const h = hashCanonical(canonicalizeDeclarationText(vf, raw));
+    hashCache.set(vf, h);
+    return h;
+  };
+
+  let identical = true;
+  while (queue.length > 0) {
+    const [bf, cf] = queue.shift()!;
+    const pairKey = `${bf}\0${cf}`;
+    if (visited.has(pairKey)) continue;
+    visited.add(pairKey);
+
+    const bHash = getHash(bf);
+    const cHash = getHash(cf);
+    if (bHash === undefined || bHash !== cHash) {
+      identical = false;
+      break;
+    }
+
+    const bRaw = readOriginalText(bf);
+    const cRaw = readOriginalText(cf);
+    if (bRaw === undefined || cRaw === undefined) {
+      identical = false;
+      break;
+    }
+
+    const bSf = ts.createSourceFile(bf, bRaw, ts.ScriptTarget.ESNext, true);
+    const cSf = ts.createSourceFile(cf, cRaw, ts.ScriptTarget.ESNext, true);
+    if (!allowSelfImport && (hasSelfPackageImport(bSf, pkgName) || hasSelfPackageImport(cSf, pkgName))) {
+      identical = false;
+      break;
+    }
+
+    const bDeps = collectLocalRelativeDeps(bf, bSf, fileExists);
+    const cDeps = collectLocalRelativeDeps(cf, cSf, fileExists);
+    if (bDeps.length !== cDeps.length) {
+      identical = false;
+      break;
+    }
+    for (let i = 0; i < bDeps.length; i++) {
+      const bDep = bDeps[i]!;
+      const cDep = cDeps[i]!;
+      const bRel = path.posix.relative(path.posix.dirname(bf), bDep);
+      const cRel = path.posix.relative(path.posix.dirname(cf), cDep);
+      if (bRel !== cRel) {
+        identical = false;
+        break;
+      }
+      queue.push([bDep, cDep]);
+    }
+    if (!identical) break;
+  }
+
+  treeCache.set(rootKey, identical);
+  return identical;
+}
+
+function hasSelfPackageImport(sf: ts.SourceFile, pkgName: string): boolean {
+  if (!pkgName) return false;
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found) return;
+    if (
+      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      node.moduleSpecifier &&
+      ts.isStringLiteral(node.moduleSpecifier)
+    ) {
+      const s = node.moduleSpecifier.text;
+      if (s === pkgName || s.startsWith(`${pkgName}/`)) {
+        found = true;
+        return;
+      }
+    }
+    if (
+      ts.isImportEqualsDeclaration(node) &&
+      ts.isExternalModuleReference(node.moduleReference) &&
+      ts.isStringLiteral(node.moduleReference.expression)
+    ) {
+      const s = node.moduleReference.expression.text;
+      if (s === pkgName || s.startsWith(`${pkgName}/`)) {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return found;
+}
+
 function collectLocalRelativeDeps(
   virtualFile: string,
   sf: ts.SourceFile,
   fileExists: (f: string) => boolean,
 ): string[] {
   const specs: string[] = [];
+  for (const ref of sf.referencedFiles) {
+    const r = ref.fileName;
+    if (r.startsWith('./') || r.startsWith('../') || !path.posix.isAbsolute(r)) {
+      specs.push(r.startsWith('.') ? r : `./${r}`);
+    }
+  }
   const visit = (node: ts.Node): void => {
     if (
       (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
@@ -652,10 +860,102 @@ function detectDefaultTypes(candRoot: string, baseRoot: string): string[] {
   return [];
 }
 
+function detectAmbientModuleNames(
+  virtualFiles: string[],
+  pkgName: string,
+  readOriginalText: (f: string) => string | undefined,
+): Set<string> {
+  const names = new Set<string>();
+  if (!pkgName) return names;
+  for (const vf of virtualFiles) {
+    if (!isDeclarationFile(vf)) continue;
+    const raw = readOriginalText(vf);
+    if (!raw || !raw.includes('declare module')) continue;
+    const sf = ts.createSourceFile(vf, raw, ts.ScriptTarget.ESNext, true);
+    if (ts.isExternalModule(sf)) continue;
+    for (const stmt of sf.statements) {
+      if (ts.isModuleDeclaration(stmt) && ts.isStringLiteral(stmt.name)) {
+        const modName = stmt.name.text;
+        if (modName === pkgName || modName.startsWith(`${pkgName}/`)) {
+          names.add(modName);
+        }
+      }
+    }
+  }
+  return names;
+}
+
+function rewriteAmbientModuleNames(
+  fileName: string,
+  sourceText: string,
+  targetNames: Set<string>,
+  prefix: string,
+): string {
+  let hasAny = false;
+  for (const name of targetNames) {
+    if (sourceText.includes(name)) {
+      hasAny = true;
+      break;
+    }
+  }
+  if (!hasAny) return sourceText;
+
+  const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.ESNext, true);
+  const edits: Array<{ start: number; end: number; replacement: string }> = [];
+  const rewriteLiteral = (lit: ts.StringLiteral): void => {
+    if (targetNames.has(lit.text)) {
+      edits.push({
+        start: lit.getStart(sf),
+        end: lit.getEnd(),
+        replacement: JSON.stringify(`${prefix}${lit.text}`),
+      });
+    }
+  };
+
+  const visit = (node: ts.Node): void => {
+    if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name)) {
+      rewriteLiteral(node.name);
+    } else if (
+      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      node.moduleSpecifier &&
+      ts.isStringLiteral(node.moduleSpecifier)
+    ) {
+      rewriteLiteral(node.moduleSpecifier);
+    } else if (
+      ts.isImportEqualsDeclaration(node) &&
+      ts.isExternalModuleReference(node.moduleReference) &&
+      ts.isStringLiteral(node.moduleReference.expression)
+    ) {
+      rewriteLiteral(node.moduleReference.expression);
+    } else if (
+      ts.isImportTypeNode(node) &&
+      ts.isLiteralTypeNode(node.argument) &&
+      ts.isStringLiteral(node.argument.literal)
+    ) {
+      rewriteLiteral(node.argument.literal);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+
+  if (edits.length === 0) return sourceText;
+  edits.sort((a, b) => b.start - a.start || b.end - a.end);
+  let output = sourceText;
+  let lastStart = output.length + 1;
+  for (const edit of edits) {
+    if (edit.end > lastStart) continue;
+    output = output.slice(0, edit.start) + edit.replacement + output.slice(edit.end);
+    lastStart = edit.start;
+  }
+  return output;
+}
+
 function sanitizeDiagnostic(message: string): string {
   return message
     .replaceAll(`${BASELINE_ROOT}/`, 'baseline/')
     .replaceAll(`${CANDIDATE_ROOT}/`, 'candidate/')
+    .replaceAll(AMBIENT_BASE_PREFIX, '')
+    .replaceAll(AMBIENT_CAND_PREFIX, '')
     .replaceAll('__tb_protected_', 'protected ')
     .replaceAll('__tb_class_brand__', '<private>')
     .replaceAll('__tb_unique_symbol__', 'unique symbol ');

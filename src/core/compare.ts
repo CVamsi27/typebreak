@@ -6,7 +6,7 @@ import {
   type ClassMetadata,
   type EnumMetadata,
 } from './normalize.js';
-import type { DiagnosticQuery, DualProgram } from './program.js';
+import { BASE_ALIAS_PLACEHOLDER, type DiagnosticQuery, type DualProgram } from './program.js';
 import type { ApiChange, ChangeCategory, EntrypointSpec, SourceLocation } from './types.js';
 
 interface PendingDiagnostic {
@@ -73,8 +73,11 @@ export function compareEntrypoints(
       continue;
     }
 
-    const baseModSym = dual.checker.getSymbolAtLocation(baseSf);
-    const candModSym = dual.checker.getSymbolAtLocation(candSf);
+    const importSpec = formatImportSpec(dual.pkgName, subpath);
+    const baseAmbientSpec = dual.getAmbientModuleSpec(baseFile, importSpec) ?? dual.getAmbientModuleSpec(baseFile, dual.pkgName);
+    const candAmbientSpec = dual.getAmbientModuleSpec(candFile, importSpec) ?? dual.getAmbientModuleSpec(candFile, dual.pkgName);
+    const baseModSym = resolveModuleSymbol(dual.checker, baseSf, dual.pkgName, importSpec, baseAmbientSpec);
+    const candModSym = resolveModuleSymbol(dual.checker, candSf, dual.pkgName, importSpec, candAmbientSpec);
     if (!baseModSym || !candModSym) {
       warnings.push(`No module exports found for subpath "${subpath}" (may be a script declaration file).`);
       continue;
@@ -96,15 +99,17 @@ export function compareEntrypoints(
     const activeDual = stubbedDual ?? dual;
     const activeBaseSf = activeDual.program.getSourceFile(baseFile) ?? baseSf;
     const activeCandSf = activeDual.program.getSourceFile(candFile) ?? candSf;
-    const activeBaseMod = activeDual.checker.getSymbolAtLocation(activeBaseSf) ?? baseModSym;
-    const activeCandMod = activeDual.checker.getSymbolAtLocation(activeCandSf) ?? candModSym;
+    const activeBaseMod =
+      resolveModuleSymbol(activeDual.checker, activeBaseSf, dual.pkgName, importSpec, baseAmbientSpec) ?? baseModSym;
+    const activeCandMod =
+      resolveModuleSymbol(activeDual.checker, activeCandSf, dual.pkgName, importSpec, candAmbientSpec) ?? candModSym;
     const activeBaseExports = stubbedDual ? collectExportMap(activeDual.checker, activeBaseMod) : baseExports;
     const activeCandExports = stubbedDual ? collectExportMap(activeDual.checker, activeCandMod) : candExports;
 
     const sccNames = collectAllSccNames(dual, baseFile, candFile);
-    const importSpec = formatImportSpec(dual.pkgName, subpath);
     const visitedModules = new Set<string>();
     const entrypointDecls = collectEntrypointDeclTargets(activeDual.checker, activeBaseExports);
+    const baseExportNames = new Set(activeBaseExports.keys());
     const activeBatchQueries: DiagnosticQuery[] = [];
     const activePendingDiagnostics: PendingDiagnostic[] = [];
     const activePendingGenerics: PendingGenericCheck[] = [];
@@ -138,6 +143,8 @@ export function compareEntrypoints(
         exportName,
         baseFile,
         candFile,
+        baseAmbientSpec,
+        candAmbientSpec,
         baseSym,
         candSym,
         baseLoc,
@@ -149,6 +156,7 @@ export function compareEntrypoints(
         sccNames,
         visitedModules,
         entrypointDecls,
+        baseExportNames,
         depth: 0,
       });
       changes.push(...pairChanges);
@@ -169,13 +177,13 @@ export function compareEntrypoints(
     }
 
     if (stubbedDual && activeBatchQueries.length > 0) {
-      flushBatchDiagnostics(stubbedDual, activeBatchQueries, activePendingDiagnostics, activePendingGenerics, changes);
+      flushBatchDiagnostics(stubbedDual, activeBatchQueries, activePendingDiagnostics, activePendingGenerics, changes, warnings);
     }
   }
 
   // Run ALL deferred reason diagnostics & generic body checks in ONE batched ts.Program pass.
   if (batchQueries.length > 0) {
-    flushBatchDiagnostics(dual, batchQueries, pendingDiagnostics, pendingGenerics, changes);
+    flushBatchDiagnostics(dual, batchQueries, pendingDiagnostics, pendingGenerics, changes, warnings);
   }
 
   return { changes, warnings, entrypointsCompared, exportsCompared };
@@ -187,8 +195,9 @@ function flushBatchDiagnostics(
   pendingDiagnostics: PendingDiagnostic[],
   pendingGenerics: PendingGenericCheck[],
   changes: ApiChange[],
+  warnings: string[],
 ): void {
-  const diagMap = dual.diagnoseBatch(batchQueries);
+  const { diagnostics: diagMap, skippedIds, depthLimitedIds } = dual.diagnoseBatch(batchQueries);
   for (const pending of pendingDiagnostics) {
     const msgs = diagMap.get(pending.query.id);
     if (msgs && msgs[0]) {
@@ -196,6 +205,17 @@ function flushBatchDiagnostics(
     }
   }
   for (const g of pendingGenerics) {
+    if (
+      skippedIds.has(g.c2bId) ||
+      skippedIds.has(g.b2cId) ||
+      depthLimitedIds.has(g.c2bId) ||
+      depthLimitedIds.has(g.b2cId)
+    ) {
+      warnings.push(
+        `Skipped generic body check for "${g.exportName}" in "${g.subpath}" due to TypeScript recursion/stack limit.`,
+      );
+      continue;
+    }
     const c2bErrors = diagMap.get(g.c2bId) ?? [];
     const b2cErrors = diagMap.get(g.b2cId) ?? [];
     const candToBaseOk = c2bErrors.length === 0;
@@ -254,6 +274,8 @@ interface CompareExportPairInput {
   exportName: string;
   baseFile: string;
   candFile: string;
+  baseAmbientSpec?: string;
+  candAmbientSpec?: string;
   baseSym: ts.Symbol;
   candSym: ts.Symbol;
   baseLoc?: SourceLocation;
@@ -265,6 +287,7 @@ interface CompareExportPairInput {
   sccNames: Set<string>;
   visitedModules: Set<string>;
   entrypointDecls: Map<string, string>;
+  baseExportNames: Set<string>;
   depth: number;
 }
 
@@ -277,6 +300,8 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
     exportName,
     baseFile,
     candFile,
+    baseAmbientSpec,
+    candAmbientSpec,
     baseLoc,
     candLoc,
     warnings,
@@ -286,12 +311,34 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
     sccNames,
     visitedModules,
     entrypointDecls,
+    baseExportNames,
     depth,
   } = input;
   const checker = dual.checker;
   const baseSym = resolveAlias(checker, input.baseSym);
   const candSym = resolveAlias(checker, input.candSym);
   const changes: ApiChange[] = [];
+
+  // O(1) short-circuit when identical-subtree aliasing resolved both symbols to the exact same symbol,
+  // or when both symbols come from corresponding canonically identical declaration subtrees.
+  if (baseSym === candSym) {
+    return changes;
+  }
+  const bDeclFile = (baseSym.valueDeclaration ?? baseSym.declarations?.[0])?.getSourceFile().fileName;
+  const cDeclFile = (candSym.valueDeclaration ?? candSym.declarations?.[0])?.getSourceFile().fileName;
+  if (
+    !rawDual.hasAmbientModules() &&
+    bDeclFile &&
+    cDeclFile &&
+    bDeclFile.startsWith('/__typebreak_baseline__/') &&
+    cDeclFile.startsWith('/__typebreak_candidate__/')
+  ) {
+    const bRel = bDeclFile.slice('/__typebreak_baseline__/'.length);
+    const cRel = cDeclFile.slice('/__typebreak_candidate__/'.length);
+    if (bRel === cRel && rawDual.hasIdenticalCanonicalTree(bDeclFile, cDeclFile)) {
+      return changes;
+    }
+  }
 
   const baseIsModule = Boolean(baseSym.flags & ts.SymbolFlags.ValueModule);
   const candIsModule = Boolean(candSym.flags & ts.SymbolFlags.ValueModule);
@@ -402,41 +449,57 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
           `Skipped value comparison for "${exportName}" in "${subpath}" because its type resolved to any/error.`,
         );
       } else {
-        const candToBase = checker.isTypeAssignableTo(newType, oldType);
-        const baseToCand = checker.isTypeAssignableTo(oldType, newType);
-        const category: ChangeCategory = baseClass ? 'class' : 'value-type';
+        const candToBase = safeIsAssignable(checker, newType, oldType, `${exportName} in "${subpath}"`, warnings);
+        const baseToCand =
+          candToBase === null
+            ? null
+            : safeIsAssignable(checker, oldType, newType, `${exportName} in "${subpath}"`, warnings);
+        if (candToBase === null || baseToCand === null) {
+          // Recursion limit warning already recorded.
+        } else {
+          const category: ChangeCategory = baseClass ? 'class' : 'value-type';
 
-        if (!candToBase) {
-          const proof = buildValueProof(checker, importSpec, exportName, oldType, newType, Boolean(baseClass));
-          const change: ApiChange = {
-            id: `value/incompatible-change:${subpath}:${exportName}`,
-            severity: 'major',
-            category,
-            subpath,
-            symbol: exportName,
-            code: 'value/incompatible-change',
-            message: `Incompatible value change in "${exportName}" (${formatShortType(checker, oldType)} → ${formatShortType(checker, newType)}).`,
-            reason: buildFallbackTypeReason(checker, oldType, newType),
-            proof,
-            baselineLocation: baseLoc,
-            candidateLocation: candLoc,
-          };
-          const qid = `diag:v:${batchQueries.length}`;
-          batchQueries.push({ id: qid, baseFile, candFile, exportName, kind: 'value', direction: 'candToBase' });
-          pendingDiagnostics.push({ query: batchQueries[batchQueries.length - 1]!, targetChange: change });
-          changes.push(change);
-        } else if (!baseToCand) {
-          changes.push({
-            id: `value/compatible-expansion:${subpath}:${exportName}`,
-            severity: 'minor',
-            category,
-            subpath,
-            symbol: exportName,
-            code: 'value/compatible-expansion',
-            message: `Backwards-compatible expansion in "${exportName}".`,
-            baselineLocation: baseLoc,
-            candidateLocation: candLoc,
-          });
+          if (!candToBase) {
+            const proof = buildValueProof(checker, importSpec, exportName, oldType, newType, Boolean(baseClass));
+            const change: ApiChange = {
+              id: `value/incompatible-change:${subpath}:${exportName}`,
+              severity: 'major',
+              category,
+              subpath,
+              symbol: exportName,
+              code: 'value/incompatible-change',
+              message: `Incompatible value change in "${exportName}" (${formatShortType(checker, oldType)} → ${formatShortType(checker, newType)}).`,
+              reason: buildFallbackTypeReason(checker, oldType, newType),
+              proof,
+              baselineLocation: baseLoc,
+              candidateLocation: candLoc,
+            };
+            const qid = `diag:v:${batchQueries.length}`;
+            batchQueries.push({
+              id: qid,
+              baseFile,
+              candFile,
+              baseAmbientSpec,
+              candAmbientSpec,
+              exportName,
+              kind: 'value',
+              direction: 'candToBase',
+            });
+            pendingDiagnostics.push({ query: batchQueries[batchQueries.length - 1]!, targetChange: change });
+            changes.push(change);
+          } else if (!baseToCand) {
+            changes.push({
+              id: `value/compatible-expansion:${subpath}:${exportName}`,
+              severity: 'minor',
+              category,
+              subpath,
+              symbol: exportName,
+              code: 'value/compatible-expansion',
+              message: `Backwards-compatible expansion in "${exportName}".`,
+              baselineLocation: baseLoc,
+              candidateLocation: candLoc,
+            });
+          }
         }
       }
     }
@@ -474,17 +537,14 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
 
     if (baseTypeParams.length > 0 && candTypeParams.length >= baseTypeParams.length) {
       // Defer instantiated generic body comparison to the single batched ts.Program pass.
-      const paramsHeader = baseTypeParams.map((p, idx) => {
-        const constraintText = p.constraint ? ` extends ${p.constraint.getText()}` : '';
-        const safeConstraint = constraintText && !hasLocalReference(p.constraint!) ? constraintText : '';
-        return `__TB_T${idx}${safeConstraint}`;
-      });
-      const argNames = baseTypeParams.map((_, idx) => `__TB_T${idx}`);
+      const { paramsHeader, argNames } = buildBatchGenericParams(baseTypeParams, baseExportNames);
       const c2bId = `gen:c2b:${batchQueries.length}`;
       batchQueries.push({
         id: c2bId,
         baseFile,
         candFile,
+        baseAmbientSpec,
+        candAmbientSpec,
         exportName,
         kind: 'generic',
         direction: 'candToBase',
@@ -496,6 +556,8 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
         id: b2cId,
         baseFile,
         candFile,
+        baseAmbientSpec,
+        candAmbientSpec,
         exportName,
         kind: 'generic',
         direction: 'baseToCand',
@@ -516,8 +578,14 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
       return changes;
     }
 
-    const candToBase = checker.isTypeAssignableTo(newType, oldType);
-    const baseToCand = checker.isTypeAssignableTo(oldType, newType);
+    const candToBase = safeIsAssignable(checker, newType, oldType, `${exportName} in "${subpath}"`, warnings);
+    const baseToCand =
+      candToBase === null
+        ? null
+        : safeIsAssignable(checker, oldType, newType, `${exportName} in "${subpath}"`, warnings);
+    if (candToBase === null || baseToCand === null) {
+      return changes;
+    }
 
     if (!candToBase && !baseToCand) {
       const change: ApiChange = {
@@ -534,7 +602,16 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
         candidateLocation: candLoc,
       };
       const qid = `diag:t:${batchQueries.length}`;
-      const query: DiagnosticQuery = { id: qid, baseFile, candFile, exportName, kind: 'type', direction: 'candToBase' };
+      const query: DiagnosticQuery = {
+        id: qid,
+        baseFile,
+        candFile,
+        baseAmbientSpec,
+        candAmbientSpec,
+        exportName,
+        kind: 'type',
+        direction: 'candToBase',
+      };
       batchQueries.push(query);
       pendingDiagnostics.push({ query, targetChange: change });
       changes.push(change);
@@ -553,7 +630,16 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
         candidateLocation: candLoc,
       };
       const qid = `diag:t:${batchQueries.length}`;
-      const query: DiagnosticQuery = { id: qid, baseFile, candFile, exportName, kind: 'type', direction: 'candToBase' };
+      const query: DiagnosticQuery = {
+        id: qid,
+        baseFile,
+        candFile,
+        baseAmbientSpec,
+        candAmbientSpec,
+        exportName,
+        kind: 'type',
+        direction: 'candToBase',
+      };
       batchQueries.push(query);
       pendingDiagnostics.push({ query, targetChange: change });
       changes.push(change);
@@ -611,7 +697,16 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
           candidateLocation: candLoc,
         };
         const qid = `diag:t:${batchQueries.length}`;
-        const query: DiagnosticQuery = { id: qid, baseFile, candFile, exportName, kind: 'type', direction: 'baseToCand' };
+        const query: DiagnosticQuery = {
+          id: qid,
+          baseFile,
+          candFile,
+          baseAmbientSpec,
+          candAmbientSpec,
+          exportName,
+          kind: 'type',
+          direction: 'baseToCand',
+        };
         batchQueries.push(query);
         pendingDiagnostics.push({ query, targetChange: change });
         changes.push(change);
@@ -801,7 +896,11 @@ function compareTypeParameters(input: CompareTypeParamsInput): ApiChange[] {
       continue;
     }
     if (!isUnresolvedAny(oldConstraint) && !isUnresolvedAny(newConstraint)) {
-      if (!checker.isTypeAssignableTo(oldConstraint, newConstraint)) {
+      if (areDependentConstraintsIdentical(oldParam.constraint, newParam.constraint, baseTypeParams, candTypeParams, i)) {
+        continue;
+      }
+      const ok = safeIsAssignable(checker, oldConstraint, newConstraint, `${exportName} constraint in "${subpath}"`, []);
+      if (ok === false) {
         changes.push({
           id: `type/type-param-constraint-tightened:${subpath}:${exportName}:${i}`,
           severity: 'major',
@@ -819,6 +918,46 @@ function compareTypeParameters(input: CompareTypeParamsInput): ApiChange[] {
   }
 
   return changes;
+}
+
+function areDependentConstraintsIdentical(
+  oldConstraint: ts.TypeNode | undefined,
+  newConstraint: ts.TypeNode | undefined,
+  baseTypeParams: readonly ts.TypeParameterDeclaration[],
+  candTypeParams: readonly ts.TypeParameterDeclaration[],
+  paramIndex: number,
+): boolean {
+  if (!oldConstraint || !newConstraint || paramIndex === 0) return false;
+  const normalize = (node: ts.TypeNode, params: readonly ts.TypeParameterDeclaration[]): { text: string; usesParam: boolean } => {
+    const map = new Map<string, string>();
+    for (let j = 0; j < paramIndex; j++) {
+      const name = params[j]?.name.text;
+      if (name) map.set(name, `__TB_P${j}`);
+    }
+    const sf = node.getSourceFile();
+    const baseStart = node.getStart(sf);
+    const edits: Array<{ start: number; end: number; replacement: string }> = [];
+    let usesParam = false;
+    const visit = (n: ts.Node): void => {
+      if (ts.isTypeReferenceNode(n) && ts.isIdentifier(n.typeName) && map.has(n.typeName.text)) {
+        usesParam = true;
+        edits.push({ start: n.typeName.getStart(sf), end: n.typeName.getEnd(), replacement: map.get(n.typeName.text)! });
+        if (n.typeArguments) for (const a of n.typeArguments) visit(a);
+        return;
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(node);
+    let text = node.getText(sf);
+    edits.sort((a, b) => b.start - a.start || b.end - a.end);
+    for (const e of edits) {
+      text = text.slice(0, e.start - baseStart) + e.replacement + text.slice(e.end - baseStart);
+    }
+    return { text: text.replace(/\s+/g, ' ').trim(), usesParam };
+  };
+  const a = normalize(oldConstraint, baseTypeParams);
+  const b = normalize(newConstraint, candTypeParams);
+  return a.usesParam && b.usesParam && a.text === b.text;
 }
 
 function collectAllSccNames(dual: DualProgram, _baseFile: string, _candFile: string): Set<string> {
@@ -1170,19 +1309,228 @@ function verifySccMemberWithStubs(
   return errs.filter((e) => !e.includes('Cannot find name'));
 }
 
-function hasLocalReference(node: ts.Node): boolean {
-  let found = false;
-  const builtIns = new Set(['string', 'number', 'boolean', 'symbol', 'bigint', 'object', 'unknown', 'any', 'never', 'void', 'undefined', 'null', 'Record', 'Array', 'ReadonlyArray', 'Promise', 'Partial', 'Required', 'Pick', 'Omit']);
+function safeIsAssignable(
+  checker: ts.TypeChecker,
+  source: ts.Type,
+  target: ts.Type,
+  label: string,
+  warnings: string[],
+): boolean | null {
+  try {
+    return checker.isTypeAssignableTo(source, target);
+  } catch (err) {
+    if (err instanceof RangeError) {
+      warnings.push(
+        `Skipped deep assignability check for "${label}" due to TypeScript recursion stack limit.`,
+      );
+      return null;
+    }
+    throw err;
+  }
+}
+
+function resolveModuleSymbol(
+  checker: ts.TypeChecker,
+  sf: ts.SourceFile,
+  pkgName: string,
+  importSpec: string,
+  ambientSpec?: string,
+): ts.Symbol | undefined {
+  const direct = checker.getSymbolAtLocation(sf);
+  if (direct) return direct;
+  const targets = new Set([importSpec, pkgName]);
+  if (ambientSpec) targets.add(ambientSpec);
+  for (const stmt of sf.statements) {
+    if (ts.isModuleDeclaration(stmt) && ts.isStringLiteral(stmt.name) && targets.has(stmt.name.text)) {
+      return checker.getSymbolAtLocation(stmt.name);
+    }
+  }
+  return undefined;
+}
+
+const BATCH_BUILTIN_TYPES = new Set([
+  'string',
+  'number',
+  'boolean',
+  'symbol',
+  'bigint',
+  'object',
+  'unknown',
+  'any',
+  'never',
+  'void',
+  'undefined',
+  'null',
+  'Record',
+  'Array',
+  'ReadonlyArray',
+  'Promise',
+  'PromiseLike',
+  'ArrayLike',
+  'Partial',
+  'Required',
+  'Readonly',
+  'Pick',
+  'Omit',
+  'Exclude',
+  'Extract',
+  'NonNullable',
+  'ReturnType',
+  'Parameters',
+  'ConstructorParameters',
+  'InstanceType',
+  'Awaited',
+  'Capitalize',
+  'Uncapitalize',
+  'Uppercase',
+  'Lowercase',
+  'PropertyKey',
+  'Object',
+  'Function',
+  'Date',
+  'RegExp',
+  'Error',
+  'Map',
+  'Set',
+  'WeakMap',
+  'WeakSet',
+  'Iterable',
+  'AsyncIterable',
+  'Iterator',
+  'AsyncIterator',
+  'Uint8Array',
+  'Buffer',
+]);
+
+function buildBatchGenericParams(
+  baseTypeParams: readonly ts.TypeParameterDeclaration[],
+  baseExportNames: Set<string>,
+): { paramsHeader: string[]; argNames: string[] } {
+  const paramsHeader: string[] = [];
+  const argNames: string[] = [];
+  const paramReplacement = new Map<string, string>();
+
+  for (let idx = 0; idx < baseTypeParams.length; idx++) {
+    const p = baseTypeParams[idx]!;
+    const placeholder = `__TB_T${idx}`;
+    if (!p.constraint) {
+      paramsHeader.push(placeholder);
+      argNames.push(placeholder);
+      paramReplacement.set(p.name.text, placeholder);
+      continue;
+    }
+    const rewritten = rewriteConstraintForBatch(p.constraint, paramReplacement, baseExportNames);
+    if (rewritten !== null) {
+      paramsHeader.push(`${placeholder} extends ${rewritten}`);
+      argNames.push(placeholder);
+      paramReplacement.set(p.name.text, placeholder);
+    } else {
+      argNames.push('any');
+      paramReplacement.set(p.name.text, 'any');
+    }
+  }
+
+  return { paramsHeader, argNames };
+}
+
+function getLeftmostIdentifier(name: ts.EntityName): ts.Identifier {
+  let cur: ts.EntityName = name;
+  while (ts.isQualifiedName(cur)) {
+    cur = cur.left;
+  }
+  return cur;
+}
+
+function rewriteConstraintForBatch(
+  constraint: ts.TypeNode,
+  paramReplacement: Map<string, string>,
+  baseExportNames: Set<string>,
+): string | null {
+  const sf = constraint.getSourceFile();
+  const baseStart = constraint.getStart(sf);
+  const edits: Array<{ start: number; end: number; replacement: string }> = [];
+  let unexpressible = false;
+
   const visit = (n: ts.Node): void => {
-    if (found) return;
-    if (ts.isTypeReferenceNode(n) && ts.isIdentifier(n.typeName) && !builtIns.has(n.typeName.text)) {
-      found = true;
+    if (unexpressible) return;
+    if (ts.isTypeReferenceNode(n)) {
+      if (ts.isIdentifier(n.typeName)) {
+        const text = n.typeName.text;
+        const rep = paramReplacement.get(text);
+        if (rep !== undefined) {
+          edits.push({ start: n.typeName.getStart(sf), end: n.typeName.getEnd(), replacement: rep });
+        } else if (BATCH_BUILTIN_TYPES.has(text)) {
+          // Keep built-in type reference as-is.
+        } else if (baseExportNames.has(text)) {
+          edits.push({
+            start: n.typeName.getStart(sf),
+            end: n.typeName.getEnd(),
+            replacement: `${BASE_ALIAS_PLACEHOLDER}.${text}`,
+          });
+        } else {
+          unexpressible = true;
+          return;
+        }
+      } else if (ts.isQualifiedName(n.typeName)) {
+        const left = getLeftmostIdentifier(n.typeName);
+        const text = left.text;
+        const rep = paramReplacement.get(text);
+        if (rep !== undefined) {
+          edits.push({ start: left.getStart(sf), end: left.getEnd(), replacement: rep });
+        } else if (BATCH_BUILTIN_TYPES.has(text)) {
+          // Keep built-in qualified root as-is.
+        } else if (baseExportNames.has(text)) {
+          edits.push({
+            start: left.getStart(sf),
+            end: left.getEnd(),
+            replacement: `${BASE_ALIAS_PLACEHOLDER}.${text}`,
+          });
+        } else {
+          unexpressible = true;
+          return;
+        }
+      }
+      if (n.typeArguments) {
+        for (const arg of n.typeArguments) visit(arg);
+      }
       return;
     }
+
+    if (ts.isTypeQueryNode(n)) {
+      const left = getLeftmostIdentifier(n.exprName);
+      if (baseExportNames.has(left.text)) {
+        edits.push({
+          start: left.getStart(sf),
+          end: left.getEnd(),
+          replacement: `${BASE_ALIAS_PLACEHOLDER}.${left.text}`,
+        });
+      } else {
+        unexpressible = true;
+        return;
+      }
+      if (n.typeArguments) {
+        for (const arg of n.typeArguments) visit(arg);
+      }
+      return;
+    }
+
     ts.forEachChild(n, visit);
   };
-  visit(node);
-  return found;
+
+  visit(constraint);
+  if (unexpressible) return null;
+
+  let text = constraint.getText(sf);
+  edits.sort((a, b) => b.start - a.start || b.end - a.end);
+  let lastStart = text.length + 1;
+  for (const edit of edits) {
+    const start = edit.start - baseStart;
+    const end = edit.end - baseStart;
+    if (end > lastStart) continue;
+    text = text.slice(0, start) + edit.replacement + text.slice(end);
+    lastStart = start;
+  }
+  return text;
 }
 
 function collectExportMap(checker: ts.TypeChecker, moduleSymbol: ts.Symbol): Map<string, ts.Symbol> {

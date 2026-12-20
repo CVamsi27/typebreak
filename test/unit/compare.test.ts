@@ -318,4 +318,108 @@ export declare class Pipe<A, B> extends Base<B> {
       expect(added.changes.some((c) => c.code === 'class/member-added' && c.symbol === 'Base.describe')).toBe(true);
     });
   });
+
+  describe('field-check regressions', () => {
+    it('preserves qualified-name generic constraints through diagnoseBatch', () => {
+      const dispatcherBase = `export declare class Dispatcher {\n  dispatch(): boolean;\n}\n`;
+      const dispatcherMinor = `export declare class Dispatcher {\n  dispatch(): boolean;\n  ping?(): void;\n}\n`;
+      const mockAgent = (getRet: string) => `
+import { Dispatcher } from './dispatcher.js';
+export declare namespace MockAgent {
+  export interface Options { connections?: number; }
+}
+export declare class MockAgent<T extends MockAgent.Options = MockAgent.Options> extends Dispatcher {
+  constructor(opts?: T);
+  get(origin: string): ${getRet};
+}
+`;
+      const entry = `export { Dispatcher } from './dispatcher.js';\nexport { MockAgent } from './mock-agent.js';\n`;
+
+      const minorPair = makePkgPair(
+        { 'dist/index.d.ts': entry, 'dist/dispatcher.d.ts': dispatcherBase, 'dist/mock-agent.d.ts': mockAgent('void') },
+        { 'dist/index.d.ts': entry, 'dist/dispatcher.d.ts': dispatcherMinor, 'dist/mock-agent.d.ts': mockAgent('void') },
+      );
+      const minorRes = checkPackages(minorPair.baseDir, minorPair.candDir, minorPair.baseDir, minorPair.candDir);
+      expect(minorRes.recommendedBump).toBe('minor');
+      expect(minorRes.changes.filter((c) => c.severity === 'major')).toEqual([]);
+      expect(minorRes.changes.some((c) => c.symbol === 'MockAgent')).toBe(false);
+
+      const majorPair = makePkgPair(
+        { 'dist/index.d.ts': entry, 'dist/dispatcher.d.ts': dispatcherBase, 'dist/mock-agent.d.ts': mockAgent('void') },
+        { 'dist/index.d.ts': entry, 'dist/dispatcher.d.ts': dispatcherMinor, 'dist/mock-agent.d.ts': mockAgent('number') },
+      );
+      const majorRes = checkPackages(majorPair.baseDir, majorPair.candDir, majorPair.baseDir, majorPair.candDir);
+      expect(majorRes.recommendedBump).toBe('major');
+      expect(majorRes.changes.some((c) => c.severity === 'major' && c.symbol === 'MockAgent')).toBe(true);
+    });
+
+    it('rewrites exported sibling constraints with dependent type parameters', () => {
+      const makeSrc = (pluginField: string, sibling: string) => `
+export interface OrgOptions { slug?: string; }
+export type OrgPlugin<O extends OrgOptions = OrgOptions, K extends keyof O = keyof O> = {
+  opts: O;
+  key: K;
+  ${pluginField}
+};
+export declare function sibling(): ${sibling};
+`;
+      const unchanged = runDiff(makeSrc('ok: boolean;', 'string'), makeSrc('ok: boolean;', 'string | number'));
+      expect(unchanged.changes.some((c) => c.symbol === 'OrgPlugin')).toBe(false);
+
+      const breaking = runDiff(makeSrc('ok: boolean;', 'string'), makeSrc('ok: string;', 'string | number'));
+      expect(breaking.recommendedBump).toBe('major');
+      expect(breaking.changes.some((c) => c.severity === 'major' && c.symbol === 'OrgPlugin')).toBe(true);
+    });
+
+    it('substitutes unexported internal constraints instead of failing TS2344', () => {
+      const makeSrc = (wrappedBody: string, sibling: string) => `
+interface InternalOpts { flag: boolean; }
+export type Wrapped<T extends InternalOpts> = { val: T; ${wrappedBody} };
+export declare function sibling(): ${sibling};
+`;
+      const unchanged = runDiff(makeSrc('ok: boolean;', 'string'), makeSrc('ok: boolean;', 'string | number'));
+      expect(unchanged.changes.some((c) => c.symbol === 'Wrapped')).toBe(false);
+
+      const breaking = runDiff(makeSrc('ok: boolean;', 'string'), makeSrc('', 'string | number'));
+      expect(breaking.recommendedBump).toBe('major');
+      expect(breaking.changes.some((c) => c.severity === 'major' && c.symbol === 'Wrapped')).toBe(true);
+    });
+
+    it('compares ambient declare module entrypoints (script .d.ts)', () => {
+      const unchanged = runDiff(
+        `declare module 'sample-lib' {\n  export function ping(): string;\n}\n`,
+        `declare module 'sample-lib' {\n  export function ping(): string;\n}\n`,
+      );
+      expect(unchanged.stats.entrypointsCompared).toBe(1);
+      expect(unchanged.stats.exportsCompared).toBe(1);
+      expect(unchanged.changes).toEqual([]);
+      expect(unchanged.recommendedBump).toBe('none');
+
+      const breaking = runDiff(
+        `declare module 'sample-lib' {\n  export function ping(): string;\n}\n`,
+        `declare module 'sample-lib' {\n  export function ping(x: number): string;\n}\n`,
+      );
+      expect(breaking.stats.entrypointsCompared).toBe(1);
+      expect(breaking.recommendedBump).toBe('major');
+    });
+
+    it('shares untouched relative subtrees while catching changes in modified files', () => {
+      const { baseDir, candDir } = makePkgPair(
+        {
+          'dist/index.d.ts': 'export { stable } from "./shared.js";\nexport { changed } from "./mod.js";\n',
+          'dist/shared.d.ts': 'export interface BigShared { a: string; b: number; }\nexport declare function stable(x: BigShared): BigShared;\n',
+          'dist/mod.d.ts': 'export declare function changed(a: string): string;\n',
+        },
+        {
+          'dist/index.d.ts': 'export { stable } from "./shared.js";\nexport { changed } from "./mod.js";\n',
+          'dist/shared.d.ts': 'export interface BigShared { a: string; b: number; }\nexport declare function stable(x: BigShared): BigShared;\n',
+          'dist/mod.d.ts': 'export declare function changed(a: number): string;\n',
+        },
+      );
+      const res = checkPackages(baseDir, candDir, baseDir, candDir);
+      expect(res.recommendedBump).toBe('major');
+      expect(res.changes.length).toBe(1);
+      expect(res.changes[0]?.symbol).toBe('changed');
+    });
+  });
 });
