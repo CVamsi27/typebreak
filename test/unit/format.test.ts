@@ -2,6 +2,15 @@ import { describe, expect, it } from 'vitest';
 import { formatJson, formatMarkdown, formatTerminal } from '../../src/report/format.js';
 import type { CheckResult } from '../../src/core/types.js';
 
+it('labels incomplete reports without a clean verdict or a required bump', () => {
+  const partial = { ...sampleResult, changes: [], incomplete: true };
+  for (const format of [formatMarkdown, formatTerminal]) {
+    const report = format(partial);
+    expect(report).toContain('INCOMPLETE');
+    expect(report).not.toMatch(/required (semver )?bump|no public api/i);
+  }
+});
+
 const sampleResult: CheckResult = {
   packageName: 'demo-lib',
   baselineVersion: '1.0.0',

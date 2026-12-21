@@ -119,6 +119,19 @@ function normalizeParamNamesTransformer(context: ts.TransformationContext): ts.T
   };
 
   const visitor: ts.Visitor = (node) => {
+    // A return type is visited while its enclosing function's lexical
+    // environment is suspended. Bodyless accessors need only their types
+    // visited, without starting another function scope via visitEachChild.
+    if (ts.isGetAccessorDeclaration(node) && !node.body) {
+      return factory.updateGetAccessorDeclaration(
+        node, node.modifiers, node.name, node.parameters, ts.visitNode(node.type, visitor, ts.isTypeNode), undefined,
+      );
+    }
+    if (ts.isSetAccessorDeclaration(node) && !node.body) {
+      return factory.updateSetAccessorDeclaration(
+        node, node.modifiers, node.name, ts.visitNodes(node.parameters, visitor, ts.isParameter), undefined,
+      );
+    }
     if (ts.isFunctionDeclaration(node) && node.parameters.length > 0) {
       const nextParams = normalizeSignatureParams(node.parameters, node.type);
       return ts.visitEachChild(

@@ -29,11 +29,15 @@ npx @veillelabs/typebreak check --expect minor --format markdown
 - `--fail-on <major|minor|mismatch>` — exit-code policy (default: `mismatch` when `--expect` is set or candidate version > baseline version, otherwise `major`)
 - `--strict-peer` — treat any tightened peer dependency constraint as `major` even for optional peers
 
-Exit codes: `0` pass, `1` policy violation, `2` usage or runtime error.
+The CLI exits with `0` for a pass, `1` for a policy violation and `2` for an incomplete check, usage error or runtime error.
 
 ## Reading the results
 
 Check the export count and warnings before relying on a pass. A package without usable declarations can still pass the manifest checks. Terminal and Markdown reports preview up to 20 warnings. Use `--format json` to retain every warning in `result.warnings`.
+
+When the compiler worker reaches its JavaScript heap limit, the CLI retries once with only manifest and top-level export checks. This report shows `INCOMPLETE`, sets `result.incomplete` to `true` and `result.ok` to `false`, and exits with code 2. The reported bump reflects only those findings. Retry with more memory before making a release decision.
+
+Type and value assignment examples use the npm alias `typebreak-baseline` for the older version. For example, install `npm install typebreak-baseline@npm:my-lib@1.2.0` alongside the candidate in a scratch project. Compile the example under the same TypeScript settings as your consumer. A cross-version assignment failure can affect applications using both versions even if a single-version upgrade compiles.
 
 For versioned export conditions such as `"types@>=5.5"`, Typebreak uses its installed TypeScript compiler to select declarations in package order. It tries the import path first and falls back to require if it finds no declaration. A single run checks one compiler version and one declaration per subpath.
 

@@ -10,11 +10,16 @@ export function checkPackages(
   baselineSource: string,
   candidateSource: string,
   options: CheckOptions = {},
+  mode: 'full' | 'memory-fallback' = 'full',
 ): CheckResult {
   const started = Date.now();
+  const incomplete = mode === 'memory-fallback';
   const baseSnap = buildPackageSnapshot(baselineRoot);
   const candSnap = buildPackageSnapshot(candidateRoot);
   const warnings: string[] = [];
+  if (incomplete) {
+    warnings.push('Compiler memory limit reached. Only the manifest and top-level exports were checked. Retry with more heap for a SemVer verdict.');
+  }
 
   const manifestChanges = diffManifests(baseSnap.manifest, candSnap.manifest, {
     strictPeer: options.strictPeer,
@@ -41,8 +46,9 @@ export function checkPackages(
       pkgName: candSnap.name || baseSnap.name,
       baseFiles,
       candFiles,
+      exportsOnly: incomplete,
     });
-    const compared = compareEntrypoints(dual, baseSnap.entrypoints, candSnap.entrypoints);
+    const compared = compareEntrypoints(dual, baseSnap.entrypoints, candSnap.entrypoints, incomplete);
     apiChanges = compared.changes;
     warnings.push(...compared.warnings);
     entrypointsCompared = compared.entrypointsCompared;
@@ -81,7 +87,8 @@ export function checkPackages(
     recommendedBump,
     expectedBump,
     failOn,
-    ok,
+    ok: ok && !incomplete,
+    ...(incomplete ? { incomplete: true } : {}),
     changes: allChanges,
     stats: {
       entrypointsCompared,

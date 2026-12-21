@@ -14,10 +14,15 @@ interface PendingDiagnostic {
   targetChange: ApiChange;
 }
 
-interface PendingGenericCheck {
+interface ProofTarget {
   subpath: string;
   importSpec: string;
   exportName: string;
+  paramsHeader?: string[];
+  argNames?: string[];
+}
+
+interface PendingGenericCheck extends ProofTarget {
   category: ChangeCategory;
   c2bId: string;
   b2cId: string;
@@ -36,6 +41,7 @@ export function compareEntrypoints(
   dual: DualProgram,
   baseEntrypoints: EntrypointSpec[],
   candEntrypoints: EntrypointSpec[],
+  exportsOnly = false,
 ): CompareEntrypointsResult {
   const changes: ApiChange[] = [];
   const warnings: string[] = [];
@@ -102,7 +108,7 @@ export function compareEntrypoints(
     const rawCandExports = collectExportMap(dual.checker, candModSym);
 
     // Fast exact short-circuit: identical canonical entrypoint + transitive local deps.
-    if (dual.hasIdenticalCanonicalTree(baseFile, candFile)) {
+    if (!exportsOnly && dual.hasIdenticalCanonicalTree(baseFile, candFile)) {
       exportsCompared += rawBaseExports.size;
       continue;
     }
@@ -124,7 +130,7 @@ export function compareEntrypoints(
           symbol: exportName,
           code: 'export/removed',
           message: `Removed export "${exportName}" from "${importSpec}".`,
-          proof: buildImportProof(importSpec, exportName),
+          proof: buildImportProof(importSpec, exportName, dual.checker, rawBaseSym),
           baselineLocation: baseLoc,
         });
         continue;
@@ -151,6 +157,7 @@ export function compareEntrypoints(
       }
 
       if (
+        exportsOnly ||
         rawBaseResolved === rawCandResolved ||
         dual.isSymbolTreeCanonicallyEqual(rawBaseResolved, rawCandResolved)
       ) {
@@ -273,7 +280,34 @@ export function compareEntrypoints(
     }
   }
 
+  if (activeStubbedDual) warnings.push(...activeStubbedDual.resolutionWarnings);
   return { changes, warnings, entrypointsCompared, exportsCompared };
+}
+
+function buildComparisonProof(
+  target: ProofTarget,
+  direction: DiagnosticQuery['direction'],
+  kind: 'type' | 'value' = 'type',
+): string {
+  const { subpath, importSpec, exportName, paramsHeader = [], argNames = [] } = target;
+  const baseline = formatImportSpec('typebreak-baseline', subpath);
+  const parameters = paramsHeader.map(p => p.replaceAll(BASE_ALIAS_PLACEHOLDER, 'Baseline'));
+  const header = parameters.length ? `<${parameters.join(', ')}>` : '';
+  const cjs = exportName === 'export=' || exportName.startsWith('export=.');
+  const suffix = cjs ? exportName.slice('export='.length) : `.${exportName}`;
+  const args = argNames.length ? `<${argNames.join(', ')}>` : '';
+  const reference = (alias: string) => `${kind === 'value' ? 'typeof ' : ''}${alias}${suffix}${args}`;
+  const from = direction === 'candToBase' ? 'Candidate' : 'Baseline';
+  const to = direction === 'candToBase' ? 'Baseline' : 'Candidate';
+  const importLine = (alias: string, spec: string) => cjs
+    ? `import type ${alias} = require(${JSON.stringify(spec)});`
+    : `import type * as ${alias} from ${JSON.stringify(spec)};`;
+  return [
+    '// Install the previous version under the npm alias typebreak-baseline.',
+    importLine('Baseline', baseline),
+    importLine('Candidate', importSpec),
+    `export function check${header}(value: ${reference(from)}): ${reference(to)} { return value; }`,
+  ].join('\n');
 }
 
 function flushBatchDiagnostics(
@@ -317,7 +351,7 @@ function flushBatchDiagnostics(
         code: 'type/incompatible-change',
         message: `Incompatible generic type change in "${g.exportName}".`,
         reason: c2bErrors[0],
-        proof: buildTypeProof(g.importSpec, g.exportName, 'both'),
+        proof: buildComparisonProof(g, 'candToBase'),
         baselineLocation: g.baseLoc,
         candidateLocation: g.candLoc,
       });
@@ -331,7 +365,7 @@ function flushBatchDiagnostics(
         code: 'type/output-incompatible',
         message: `Output-incompatible generic type change in "${g.exportName}".`,
         reason: c2bErrors[0],
-        proof: buildTypeProof(g.importSpec, g.exportName, 'output'),
+        proof: buildComparisonProof(g, 'candToBase'),
         baselineLocation: g.baseLoc,
         candidateLocation: g.candLoc,
       });
@@ -345,7 +379,7 @@ function flushBatchDiagnostics(
         code: 'type/input-incompatible',
         message: `Input-incompatible generic type change in "${g.exportName}".`,
         reason: b2cErrors[0],
-        proof: buildTypeProof(g.importSpec, g.exportName, 'input'),
+        proof: buildComparisonProof(g, 'baseToCand'),
         baselineLocation: g.baseLoc,
         candidateLocation: g.candLoc,
       });
@@ -459,13 +493,17 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
     }
   }
 
-  const baseIsModule = Boolean(baseSym.flags & ts.SymbolFlags.ValueModule);
-  const candIsModule = Boolean(candSym.flags & ts.SymbolFlags.ValueModule);
+  const baseIsModule = Boolean(baseSym.flags & ts.SymbolFlags.Module);
+  const candIsModule = Boolean(candSym.flags & ts.SymbolFlags.Module);
 
-  // Decompose ValueModule namespaces (e.g., `import * as z; export { z }; export default z;`)
+  // Decompose type-only and runtime namespaces (e.g., `import * as z; export { z }; export default z;`)
   // instead of checking the monolithic namespace object.
   if (baseIsModule && candIsModule) {
-    return compareValueModulePair(input, baseSym, candSym, depth);
+    changes.push(...compareValueModulePair(input, baseSym, candSym, depth));
+    // A merged namespace can also expose a class, interface or callable of
+    // its own. Its instance or call signature is absent from the member map.
+    const merged = ts.SymbolFlags.Type | ts.SymbolFlags.Function;
+    if (!((baseSym.flags | candSym.flags) & merged)) return changes;
   }
 
   // Coinductive member-by-member diff for cyclic generic SCC classes/interfaces
@@ -572,7 +610,7 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
           const category: ChangeCategory = baseClass ? 'class' : 'value-type';
 
           if (!candToBase) {
-            const proof = buildValueProof(checker, importSpec, exportName, oldType, newType, Boolean(baseClass));
+            const proof = buildComparisonProof(input, 'candToBase', 'value');
             const change: ApiChange = {
               id: `value/incompatible-change:${subpath}:${exportName}`,
               severity: 'major',
@@ -676,7 +714,9 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
         paramsHeader,
         argNames,
       });
-      pendingGenerics.push({ subpath, importSpec, exportName, category, c2bId, b2cId, baseLoc, candLoc });
+      pendingGenerics.push({
+        subpath, importSpec, exportName, paramsHeader, argNames, category, c2bId, b2cId, baseLoc, candLoc,
+      });
       return changes;
     }
 
@@ -707,7 +747,7 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
         code: 'type/incompatible-change',
         message: `Incompatible type change in "${exportName}" (neither assignable to the other).`,
         reason: buildFallbackTypeReason(checker, oldType, newType),
-        proof: buildTypeProof(importSpec, exportName, 'both'),
+        proof: buildComparisonProof(input, 'candToBase'),
         baselineLocation: baseLoc,
         candidateLocation: candLoc,
       };
@@ -735,7 +775,7 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
         code: 'type/output-incompatible',
         message: `Output-incompatible type change in "${exportName}" (new values are no longer assignable to the baseline type).`,
         reason: buildFallbackTypeReason(checker, oldType, newType),
-        proof: buildTypeProof(importSpec, exportName, 'output'),
+        proof: buildComparisonProof(input, 'candToBase'),
         baselineLocation: baseLoc,
         candidateLocation: candLoc,
       };
@@ -767,7 +807,7 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
             symbol: exportName,
             code: 'class/abstract-member-added',
             message: `Added abstract member(s) (${addedAbstract.join(', ')}) to class "${exportName}".`,
-            proof: buildTypeProof(importSpec, exportName, 'input'),
+            proof: buildComparisonProof(input, 'baseToCand'),
             baselineLocation: baseLoc,
             candidateLocation: candLoc,
           });
@@ -802,7 +842,7 @@ function compareExportPair(input: CompareExportPairInput): ApiChange[] {
           code: 'type/input-incompatible',
           message: `Input-incompatible type change in "${exportName}" (baseline values are no longer assignable to the new type).`,
           reason: buildFallbackTypeReason(checker, newType, oldType),
-          proof: buildTypeProof(importSpec, exportName, 'input'),
+          proof: buildComparisonProof(input, 'baseToCand'),
           baselineLocation: baseLoc,
           candidateLocation: candLoc,
         };
@@ -1103,11 +1143,11 @@ function compareValueModulePair(
   const rawBaseMod = input.rawBaseSym ? resolveAlias(rawDual.checker, input.rawBaseSym) : undefined;
   const rawCandMod = input.rawCandSym ? resolveAlias(rawDual.checker, input.rawCandSym) : undefined;
   const rawBaseMembers =
-    rawBaseMod && (rawBaseMod.flags & ts.SymbolFlags.ValueModule)
+    rawBaseMod && (rawBaseMod.flags & ts.SymbolFlags.Module)
       ? collectExportMap(rawDual.checker, rawBaseMod)
       : undefined;
   const rawCandMembers =
-    rawCandMod && (rawCandMod.flags & ts.SymbolFlags.ValueModule)
+    rawCandMod && (rawCandMod.flags & ts.SymbolFlags.Module)
       ? collectExportMap(rawDual.checker, rawCandMod)
       : undefined;
 
@@ -1141,7 +1181,7 @@ function compareValueModulePair(
         symbol: fullSymbol,
         code: 'export/removed',
         message: `Removed member "${mName}" from namespace "${exportName}" in "${importSpec}".`,
-        proof: `import { ${exportName} } from ${JSON.stringify(importSpec)};\nvoid ${exportName}.${mName};`,
+        proof: buildImportProof(importSpec, fullSymbol, checker, mBaseSym),
         baselineLocation: baseLoc,
       });
       continue;
@@ -1257,6 +1297,9 @@ function compareSccDeclPair(
   const bHeritage = getNormalizedExtendsClause(baseNodeRes.node, baseNodeRes.sf);
   const cHeritage = getNormalizedExtendsClause(candNodeRes.node, candNodeRes.sf);
   if (bHeritage !== cHeritage) {
+    const heritageProof = () => buildComparisonProof({
+      subpath, importSpec, exportName, ...buildBatchGenericParams(baseNodeRes.node.typeParameters ?? [], new Set()),
+    }, 'candToBase');
     const code = isClass ? 'class/heritage-changed' : 'type/incompatible-change';
     if (bHeritage && !cHeritage) {
       changes.push({
@@ -1267,15 +1310,13 @@ function compareSccDeclPair(
         symbol: exportName,
         code,
         message: `Removed heritage clause "${bHeritage}" from "${exportName}".`,
-        proof: buildTypeProof(importSpec, exportName, 'output'),
+        proof: heritageProof(),
         baselineLocation: baseLoc,
         candidateLocation: candLoc,
       });
     } else if (bHeritage && cHeritage) {
       const heritageErrors = verifySccHeritageWithStubs(
         stubbedDual,
-        baseFile,
-        candFile,
         baseNodeRes.node,
         candNodeRes.node,
         bHeritage,
@@ -1292,7 +1333,7 @@ function compareSccDeclPair(
           code,
           message: `Incompatible heritage clause change in "${exportName}" (${bHeritage} → ${cHeritage}).`,
           reason: heritageErrors[0],
-          proof: buildTypeProof(importSpec, exportName, 'output'),
+          proof: heritageProof(),
           baselineLocation: baseLoc,
           candidateLocation: candLoc,
         });
@@ -1362,8 +1403,6 @@ function compareSccDeclPair(
 
     const checkErrors = verifySccMemberWithStubs(
       stubbedDual,
-      baseFile,
-      candFile,
       baseNodeRes.node,
       candNodeRes.node,
       bGroup,
@@ -1497,7 +1536,9 @@ function compareSccTypeAliasPair(
       code: 'type/incompatible-change',
       message: `Incompatible recursive type alias change in "${exportName}".`,
       reason: errs[0],
-      proof: buildTypeProof(importSpec, exportName, 'both'),
+      proof: buildComparisonProof({
+        subpath, importSpec, exportName, ...buildBatchGenericParams(bRes.node.typeParameters ?? [], new Set()),
+      }, 'candToBase'),
       baselineLocation: baseLoc,
       candidateLocation: candLoc,
     },
@@ -1515,24 +1556,19 @@ function getNormalizedExtendsClause(
 
 function verifySccHeritageWithStubs(
   stubbedDual: DualProgram,
-  baseFile: string,
-  candFile: string,
   baseNode: ts.ClassDeclaration | ts.InterfaceDeclaration,
   candNode: ts.ClassDeclaration | ts.InterfaceDeclaration,
   bExtends: string,
   cExtends: string,
   isInterface: boolean,
 ): string[] {
-  const baseSpec = baseFile.replace(/\.d\.mts$/, '.mjs').replace(/\.d\.cts$/, '.cjs').replace(/\.d\.ts$/, '');
-  const candSpec = candFile.replace(/\.d\.mts$/, '.mjs').replace(/\.d\.cts$/, '.cjs').replace(/\.d\.ts$/, '');
   const bTp = baseNode.typeParameters?.map((p) => `${p.name.text} = any`).join(', ') ?? '';
   const cTp = candNode.typeParameters?.map((p) => `${p.name.text} = any`).join(', ') ?? '';
   const bHeader = bTp ? `<${bTp}>` : '';
   const cHeader = cTp ? `<${cTp}>` : '';
   const kw = isInterface ? 'interface' : 'declare class';
   const snippet = [
-    `import type * as __B from ${JSON.stringify(baseSpec)};`,
-    `import type * as __C from ${JSON.stringify(candSpec)};`,
+    'export {};',
     `${kw} __TB_HB${bHeader} ${bExtends} {}`,
     `${kw} __TB_HC${cHeader} ${cExtends} {}`,
     `const __tb_c2b: __TB_HB = null as unknown as __TB_HC;`,
@@ -1613,16 +1649,12 @@ function extractPublicProtectedMembers(
 
 function verifySccMemberWithStubs(
   stubbedDual: DualProgram,
-  baseFile: string,
-  candFile: string,
   baseNode: ts.ClassDeclaration | ts.InterfaceDeclaration,
   candNode: ts.ClassDeclaration | ts.InterfaceDeclaration,
   bGroup: ParsedClassMember[],
   cGroup: ParsedClassMember[],
   isInterface: boolean,
 ): string[] {
-  const baseSpec = baseFile.replace(/\.d\.mts$/, '.mjs').replace(/\.d\.cts$/, '.cjs').replace(/\.d\.ts$/, '');
-  const candSpec = candFile.replace(/\.d\.mts$/, '.mjs').replace(/\.d\.cts$/, '.cjs').replace(/\.d\.ts$/, '');
   const bTp = baseNode.typeParameters?.map((p) => p.name.text).join(', ') ?? '';
   const cTp = candNode.typeParameters?.map((p) => p.name.text).join(', ') ?? '';
   const stripMods = (text: string): string =>
@@ -1631,8 +1663,7 @@ function verifySccMemberWithStubs(
   const cHeader = cTp ? `<${cTp.split(',').map((t) => `${t.trim()} = any`).join(', ')}>` : '';
   const kw = isInterface ? 'interface' : 'declare class';
   const snippet = [
-    `import type * as __B from ${JSON.stringify(baseSpec)};`,
-    `import type * as __C from ${JSON.stringify(candSpec)};`,
+    'export {};',
     `${kw} __TB_B${bHeader} { ${bGroup.map((m) => stripMods(m.rawText)).join('\n')} }`,
     `${kw} __TB_C${cHeader} { ${cGroup.map((m) => stripMods(m.rawText)).join('\n')} }`,
     `const __tb_check: __TB_B = null as unknown as __TB_C;`,
@@ -2032,10 +2063,20 @@ function buildFallbackTypeReason(checker: ts.TypeChecker, oldType: ts.Type, newT
   return `Type '${formatShortType(checker, newType)}' is not assignable to type '${formatShortType(checker, oldType)}'.`;
 }
 
-function buildImportProof(importSpec: string, exportName: string): string {
+function buildImportProof(importSpec: string, exportName: string, checker: ts.TypeChecker, symbol: ts.Symbol): string {
+  const typeOnly = isTypeOnlyAlias(checker, symbol) || !hasValueFlag(resolveAlias(checker, symbol));
+  if (exportName.includes('.')) {
+    const cjs = exportName.startsWith('export=.');
+    const line = cjs
+      ? `import api = require(${JSON.stringify(importSpec)});`
+      : `import * as api from ${JSON.stringify(importSpec)};`;
+    const ref = 'api.' + (cjs ? exportName.slice('export=.'.length) : exportName);
+    return typeOnly ? `${line}\nimport Member = ${ref};\nexport type { Member };` : `${line}\nvoid ${ref};`;
+  }
   if (exportName === 'export=') {
     return `import pkg = require(${JSON.stringify(importSpec)});\nvoid pkg;`;
   }
+  if (typeOnly) return `export type { ${exportName} } from ${JSON.stringify(importSpec)};`;
   if (exportName === 'default') {
     return `import pkgDefault from ${JSON.stringify(importSpec)};\nvoid pkgDefault;`;
   }
@@ -2050,51 +2091,4 @@ function buildValueUseProof(importSpec: string, exportName: string): string {
     return `import pkgDefault from ${JSON.stringify(importSpec)};\nconsole.log(pkgDefault);`;
   }
   return `import { ${exportName} } from ${JSON.stringify(importSpec)};\nconsole.log(${exportName});`;
-}
-
-function buildValueProof(
-  checker: ts.TypeChecker,
-  importSpec: string,
-  exportName: string,
-  oldType: ts.Type,
-  newType: ts.Type,
-  isClass: boolean,
-): string {
-  const impLine =
-    exportName === 'export='
-      ? `import pkg = require(${JSON.stringify(importSpec)});`
-      : exportName === 'default'
-        ? `import pkgDefault from ${JSON.stringify(importSpec)};`
-        : `import { ${exportName} } from ${JSON.stringify(importSpec)};`;
-  const ref = exportName === 'export=' ? 'pkg' : exportName === 'default' ? 'pkgDefault' : exportName;
-
-  if (isClass) {
-    return `${impLine}\ntype BaselineCtor = ${formatShortType(checker, oldType)};\nconst _check: BaselineCtor = ${ref}; // fails on candidate`;
-  }
-  const sig = oldType.getCallSignatures()[0];
-  if (sig) {
-    const sigText = checker.signatureToString(sig);
-    return `${impLine}\nconst call: ${sigText} = ${ref}; // fails on candidate\nvoid call;`;
-  }
-  return `${impLine}\ntype Baseline = ${formatShortType(checker, oldType)};\nconst _check: Baseline = ${ref}; // fails on candidate (now ${formatShortType(checker, newType)})`;
-}
-
-function buildTypeProof(
-  importSpec: string,
-  exportName: string,
-  direction: 'input' | 'output' | 'both' = 'output',
-): string {
-  const impLine =
-    exportName === 'export='
-      ? `import type Target = require(${JSON.stringify(importSpec)});`
-      : exportName === 'default'
-        ? `import type Target from ${JSON.stringify(importSpec)};`
-        : `import type { ${exportName} as Target } from ${JSON.stringify(importSpec)};`;
-  if (direction === 'input') {
-    return `${impLine}\ndeclare const baselineValue: Baseline${exportName === 'export=' ? '' : exportName};\nconst _check: Target = baselineValue; // fails on candidate`;
-  }
-  if (direction === 'output') {
-    return `${impLine}\ndeclare const candidateValue: Target;\nconst _check: Baseline${exportName === 'export=' ? '' : exportName} = candidateValue; // fails on candidate`;
-  }
-  return `${impLine}\ndeclare const baselineValue: Baseline${exportName === 'export=' ? '' : exportName};\nconst _check: Target = baselineValue; // fails on candidate`;
 }

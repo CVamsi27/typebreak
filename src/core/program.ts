@@ -37,6 +37,7 @@ export interface DualProgram {
   hasAmbientModules(): boolean;
   getAmbientModuleSpec(virtualFile: string, moduleSpec: string): string | undefined;
   getUnresolvedExternalModules(): string[];
+  resolutionWarnings: ReadonlySet<string>;
   isDeclarationCanonicallyEqual(baseSym: ts.Symbol, candSym: ts.Symbol): boolean;
   isSymbolTreeCanonicallyEqual(baseSym: ts.Symbol, candSym: ts.Symbol): boolean;
   getSccClassNames(virtualFile: string): Set<string>;
@@ -76,6 +77,7 @@ export interface CreateDualProgramOptions {
   pkgName: string;
   baseFiles: string[];
   candFiles: string[];
+  exportsOnly?: boolean;
   /** Optional map of virtualFile -> cyclic SCC declarations to replace with nominal stubs. */
   sccStubs?: Map<string, StubEntry>;
 }
@@ -163,7 +165,7 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
     if (real !== null) {
       const raw = readOriginalText(posix);
       if (raw === undefined) return undefined;
-      const shouldNormalize = isDeclarationFile(posix);
+      const shouldNormalize = !opts.exportsOnly && isDeclarationFile(posix);
       let processed = shouldNormalize ? normalizeDeclarationSource(posix, raw) : raw;
       if (shouldNormalize) {
         if (posix.startsWith(`${BASELINE_ROOT}/`) && ambientNamesBase.size > 0) {
@@ -320,11 +322,19 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
     return { resolvedModule: undefined };
   };
 
+  // Each compiler host owns immutable inputs. The diagnostic snippet changes
+  // between batches and must always be parsed again.
+  const sourceFiles = new Map<string, ts.SourceFile>();
   const host: ts.CompilerHost = {
-    getSourceFile(fileName, languageVersion) {
+    jsDocParsingMode: ts.JSDocParsingMode.ParseNone,
+    getSourceFile(fileName, languageVersion, _onError, fresh) {
+      const cached = sourceFiles.get(fileName);
+      if (!fresh && cached) return cached;
       const text = readVirtualText(fileName);
       if (text === undefined) return undefined;
-      return ts.createSourceFile(fileName, text, languageVersion, true);
+      const source = ts.createSourceFile(fileName, text, languageVersion, true);
+      if (fileName !== CHECK_FILE) sourceFiles.set(fileName, source);
+      return source;
     },
     writeFile() {
       // Read-only compiler host.
@@ -379,7 +389,7 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
         // aliasing it to baseline gives O(1) symbol identity and cuts memory/CPU dramatically.
         if ((spec.startsWith('./') || spec.startsWith('../')) && containingVirtualRoot && containingSideHost) {
           const resolved = resolveLocal(spec, posixContaining);
-          if (isCand && !hasAnyAmbient && resolved.resolvedModule) {
+          if (isCand && !opts.exportsOnly && !hasAnyAmbient && resolved.resolvedModule) {
             const candTarget = normalizePosix(resolved.resolvedModule.resolvedFileName);
             if (candTarget.startsWith(`${CANDIDATE_ROOT}/`)) {
               const rel = candTarget.slice(CANDIDATE_ROOT.length + 1);
@@ -870,6 +880,7 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
     return cachedStubbed;
   };
 
+  const resolutionWarnings = new Set<string>();
   const diagnoseAssignability = (snippet: string): string[] => {
     virtualFileMap.set(CHECK_FILE, snippet);
     try {
@@ -877,7 +888,18 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
       const sf = checkProgram.getSourceFile(CHECK_FILE);
       if (!sf) return [];
       const diags = checkProgram.getSemanticDiagnostics(sf);
-      return diags.map((d) => sanitizeDiagnostic(ts.flattenDiagnosticMessageText(d.messageText, '\n')));
+      const errors: string[] = [];
+      for (const d of diags) {
+        const message = sanitizeDiagnostic(ts.flattenDiagnosticMessageText(d.messageText, '\n'));
+        // A missing dependency in a generated snippet is a coverage gap.
+        // Preserve independent assignment errors from the same check.
+        if ([2306, 2307, 2792, 7016].includes(d.code)) {
+          resolutionWarnings.add(`Incomplete recursive type check. ${message}`);
+        } else {
+          errors.push(message);
+        }
+      }
+      return errors;
     } catch (err) {
       if (err instanceof RangeError) return [];
       throw err;
@@ -935,7 +957,7 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
     for (let i = 0; i < queries.length; i++) {
       const q = queries[i]!;
       const isExportEquals = q.exportName === 'export=';
-      if (!isExportEquals && !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(q.exportName)) continue;
+      if (!isExportEquals && !q.exportName.split('.').every(part => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(part))) continue;
       const bAlias = isExportEquals
         ? getDefaultAlias(q.baseFile, q.baseAmbientSpec)
         : getFileAlias(q.baseFile, q.baseAmbientSpec);
@@ -1130,6 +1152,7 @@ export function createDualProgram(opts: CreateDualProgramOptions): DualProgram {
     getSccClassNames,
     getStubbedNames,
     getStubbedProgram,
+    resolutionWarnings,
     diagnoseAssignability,
     diagnoseBatch,
   };

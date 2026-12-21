@@ -15,7 +15,8 @@ export function formatTerminal(result: CheckResult): string {
   const bumpLabel = result.recommendedBump.toUpperCase();
 
   lines.push(`typebreak — ${result.packageName} (${result.baselineVersion} → ${result.candidateVersion})`);
-  lines.push(`Required SemVer bump: ${bumpLabel}${result.expectedBump ? ` | Expected: ${result.expectedBump.toUpperCase()}` : ''} | Status: ${verdict}`);
+  lines.push(result.incomplete ? 'INCOMPLETE — manifest and top-level exports only' :
+    `Required SemVer bump: ${bumpLabel}${result.expectedBump ? ` | Expected: ${result.expectedBump.toUpperCase()}` : ''} | Status: ${verdict}`);
   lines.push(
     `Compared ${result.stats.entrypointsCompared} entrypoint(s), ${result.stats.exportsCompared} export(s) in ${result.stats.durationMs}ms`,
   );
@@ -51,7 +52,7 @@ export function formatTerminal(result: CheckResult): string {
 
   if (result.stats.exportsCompared === 0) {
     lines.push('', NO_EXPORTS);
-  } else if (majors.length === 0 && minors.length === 0) {
+  } else if (!result.incomplete && majors.length === 0 && minors.length === 0) {
     lines.push('');
     lines.push('No public API or manifest changes detected.');
   }
@@ -80,7 +81,7 @@ export function formatJson(result: CheckResult): string {
 
 export function formatMarkdown(result: CheckResult): string {
   const lines: string[] = [];
-  const status = result.ok ? 'PASS' : 'FAIL';
+  const status = result.incomplete ? 'INCOMPLETE' : result.ok ? 'PASS' : 'FAIL';
   const majors = result.changes.filter((c) => c.severity === 'major');
   const minors = result.changes.filter((c) => c.severity === 'minor');
 
@@ -88,7 +89,7 @@ export function formatMarkdown(result: CheckResult): string {
   lines.push('');
   lines.push(`| Metric | Value |`);
   lines.push(`| --- | --- |`);
-  lines.push(`| Required bump | \`${result.recommendedBump.toUpperCase()}\` |`);
+  if (!result.incomplete) lines.push(`| Required bump | \`${result.recommendedBump.toUpperCase()}\` |`);
   if (result.expectedBump) {
     lines.push(`| Expected bump | \`${result.expectedBump.toUpperCase()}\` |`);
   }

@@ -9,7 +9,11 @@
 - `src/core/`: Pure SemVer, manifest diffing, nominal `.d.ts` normalization, dual-root virtual `ts.Program`, compiler-backed export comparison, and check orchestration. Cannot import `loader`, `report`, or `cli`.
 - `src/loader/`: Zero-dependency `.tgz` extraction (with Zip Slip protection) and resolution of local directories, tarballs, `npm:` specs, and `git:` refs. Cannot import `report` or `cli`.
 - `src/report/`: Terminal, JSON (`schemaVersion: 1`), and Markdown PR comment formatters. Cannot import `loader` or `cli`.
-- `src/cli/`: Argument parsing and CLI exit codes (`0` pass, `1` policy violation, `2` usage/runtime error).
+- `src/cli/` handles CLI arguments, package cleanup and compiler worker isolation. Exit codes are `0` for a pass, `1` for a policy violation and `2` for incomplete checks or errors.
+
+### Incomplete checks
+
+If the compiler worker reports `ERR_WORKER_OUT_OF_MEMORY`, the CLI makes one attempt in a new worker to compare manifests, top-level export names and runtime value removals. This skips structural checks and namespace traversal. A successful retry returns partial findings with `incomplete: true`, `ok: false` and exit code 2. Its duration includes both attempts. Other errors and failed retries remain runtime errors.
 
 ## Soundness Rules
 

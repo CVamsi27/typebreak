@@ -81,6 +81,8 @@ export interface CheckOptions {
 }
 
 export interface CheckResult {
+  /** Only manifest and top-level exports were checked after a heap limit. */
+  incomplete?: boolean;
   packageName: string;
   baselineVersion: string;
   candidateVersion: string;

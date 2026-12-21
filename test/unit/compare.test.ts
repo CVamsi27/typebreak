@@ -1,6 +1,7 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
 import { checkPackages } from '../../src/core/check.js';
 
@@ -43,11 +44,101 @@ function runDiff(baseDts: string, candDts: string) {
   return checkPackages(baseDir, candDir, baseDir, candDir);
 }
 
+function compileProof(proof: string, baseline: string, candidate: string) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'typebreak-proof-'));
+  temps.push(dir);
+  writeTree(dir, {
+    'node_modules/typebreak-baseline/index.d.ts': baseline,
+    'node_modules/sample-lib/index.d.ts': candidate,
+    'consumer.ts': proof,
+  });
+  const program = ts.createProgram([path.join(dir, 'consumer.ts')], {
+    module: ts.ModuleKind.NodeNext, noEmit: true, strict: true, skipLibCheck: true, types: [],
+  });
+  return ts.getPreEmitDiagnostics(program).map(d => d.code);
+}
+
 afterEach(() => {
   while (temps.length > 0) rmSync(temps.pop()!, { recursive: true, force: true });
 });
 
 describe('compiler-backed comparison matrix', () => {
+  it('keeps removed exports and manifest findings when the compiler exhausts its heap', () => {
+    const pair = makePkgPair(
+      { 'dist/index.d.ts': 'export declare const oldName: number; export type Id = string;',
+        'package.json': JSON.stringify({ name: 'sample-lib', types: './dist/index.d.ts', bin: { cli: './cli.js' } }) },
+      { 'dist/index.d.ts': 'export declare const newName: number; export type Id = number;' },
+    );
+    const result = checkPackages(pair.baseDir, pair.candDir, 'old', 'new', { expect: 'major' }, 'memory-fallback');
+    expect(result.incomplete).toBe(true);
+    expect(result.ok).toBe(false);
+    expect(result.changes.map(c => c.code).sort()).toEqual(['export/added', 'export/removed', 'manifest/bin-removed']);
+    expect(result.warnings[0]).toMatch(/memory/i);
+  });
+
+  it('does not pass an unchanged package when only the export list was checked', () => {
+    const pkg = { 'dist/index.d.ts': 'export type A = string;' };
+    const pair = makePkgPair(pkg, pkg);
+    const result = checkPackages(pair.baseDir, pair.candDir, 'old', 'new', {}, 'memory-fallback');
+    expect(result.ok).toBe(false);
+    expect(result.incomplete).toBe(true);
+    expect(result.stats.exportsCompared).toBe(1);
+  });
+
+  it('reports incompatible generic types inside a namespace', () => {
+    const src = (type: string) =>
+      `export declare namespace Models { export type Box<T> = { value: T; tag: ${type} }; }`;
+    const result = runDiff(src('number'), src('string'));
+    expect(result.changes).toContainEqual(expect.objectContaining({ symbol: 'Models.Box', severity: 'major' }));
+    const proof = result.changes.find(change => change.symbol === 'Models.Box')!.proof!;
+    expect(compileProof(proof, src('number'), src('number'))).toEqual([]);
+    expect(compileProof(proof, src('number'), src('string'))).toEqual([2322]);
+  });
+
+  it.each([
+    ['parse', 'export declare function parse(x: number): string;', 'export declare function parse(x: string): string;'],
+    ['plugins.Item', 'export declare namespace plugins { type Item = string; }',
+      'export declare namespace plugins { type Item = "known"; }'],
+    ['Code', 'export type Code = "one";', 'export type Code = "one" | "two";'],
+    ['export=', 'declare const api: { run(): number }; export = api;',
+      'declare const api: { run(): string }; export = api;'],
+    ['default', 'export default class C { constructor(x: string); }',
+      'export default class C { constructor(x: number); }'],
+  ])('compiles the baseline and demonstrates the assignment failure for %s', (symbol, base, candidate) => {
+    const change = runDiff(base, candidate).changes.find(c => c.symbol === symbol && c.severity === 'major');
+    expect(change?.proof).toBeDefined();
+    expect(compileProof(change!.proof!, base, base)).toEqual([]);
+    expect(compileProof(change!.proof!, base, candidate)).toEqual([2322]);
+  });
+
+  it.each([
+    ['Settings', 'export interface Settings<T> { value: T; }', 'export {};'],
+    ['plugins.Chart.stop',
+      'export declare namespace plugins { namespace Chart { function stop(): void; const id: string; } }',
+      'export declare namespace plugins { namespace Chart { const id: string; } }'],
+    ['Models.Box',
+      'export declare namespace Models { type Box<T> = { value: T }; type Id = string; }',
+      'export declare namespace Models { type Id = string; }'],
+  ])('produces a usable removal example for %s', (symbol, base, candidate) => {
+    const result = runDiff(base, candidate);
+    const proof = result.changes.find(change => change.symbol === symbol)!.proof!;
+    expect(compileProof(proof, base, base)).toEqual([]);
+    expect(compileProof(proof, base, candidate)).toHaveLength(1);
+  });
+
+  it('checks getters and setters nested in a method return type', () => {
+    const source = (type: string) =>
+      `export declare class Client { open(id: string): { get value(): ${type}; set value(next: ${type}); }; }`;
+    const result = runDiff(source('string'), source('number'));
+    expect(result.changes).toContainEqual(expect.objectContaining({ severity: 'major', symbol: 'Client' }));
+  });
+
+  it('ignores argument renames inside accessors returned by a function', () => {
+    const source = (name: string) =>
+      `export declare function store(): { get read(): (${name}: string) => number; set write(fn: (${name}: string) => void); };`;
+    expect(runDiff(source('a'), source('b')).changes).toEqual([]);
+  });
+
   describe('breaking changes (MAJOR)', () => {
     it('finds removals behind a versioned types condition even when the fallback sorts first', () => {
       const common = {
@@ -339,6 +430,29 @@ export declare class Pipe<A, B> extends Base<B> {
   });
 
   describe('field-check regressions', () => {
+    it('distinguishes unresolved imports from a changed member in a recursive class', () => {
+      const source = (module: string, tag: string) => `
+        export declare class A<T> { next(): B<T>; load(): import("${module}").Response; tag(): ${tag}; }
+        export declare class B<T> { next(): C<T>; }
+        export declare class C<T> { next(): A<T>; }
+      `;
+      const result = runDiff(source('external-one', 'number'), source('external-two', 'string'));
+      expect(result.changes.filter(c => c.severity === 'major').map(c => c.symbol)).toEqual(['A.tag']);
+      expect(result.warnings.join(' ')).toContain('external-two');
+    });
+
+    it('checks ambient class members without trying to import the script as a module', () => {
+      const source = (params: string) => `
+        declare module "sample-lib" {
+          export class A<T> { next(): B<T>; send(${params}): void; }
+          export class B<T> { next(): C<T>; }
+          export class C<T> { next(): A<T>; }
+        }
+      `;
+      const result = runDiff(source(''), source('extra?: string'));
+      expect(result.changes.filter(c => c.severity === 'major')).toEqual([]);
+    });
+
     it('preserves qualified-name generic constraints through diagnoseBatch', () => {
       const dispatcherBase = `export declare class Dispatcher {\n  dispatch(): boolean;\n}\n`;
       const dispatcherMinor = `export declare class Dispatcher {\n  dispatch(): boolean;\n  ping?(): void;\n}\n`;
