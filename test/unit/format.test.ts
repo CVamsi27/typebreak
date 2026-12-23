@@ -2,6 +2,15 @@ import { describe, expect, it } from 'vitest';
 import { formatJson, formatMarkdown, formatTerminal } from '../../src/report/format.js';
 import type { CheckResult } from '../../src/core/types.js';
 
+it('labels incomplete reports without a clean verdict or a required bump', () => {
+  const partial = { ...sampleResult, changes: [], incomplete: true };
+  for (const format of [formatMarkdown, formatTerminal]) {
+    const report = format(partial);
+    expect(report).toContain('INCOMPLETE');
+    expect(report).not.toMatch(/required (semver )?bump|no public api/i);
+  }
+});
+
 const sampleResult: CheckResult = {
   packageName: 'demo-lib',
   baselineVersion: '1.0.0',
@@ -64,5 +73,29 @@ describe('report formatters', () => {
     expect(md).toContain('## typebreak: FAIL');
     expect(md).toContain('```ts');
     expect(md).toContain('<details>');
+  });
+});
+
+describe('comparison coverage', () => {
+  it.each([['terminal', formatTerminal], ['markdown', formatMarkdown]] as const)('makes missing coverage explicit in %s', (_name, format) => {
+    const report = format({
+      ...sampleResult, changes: [], warnings: ['Unable to resolve declarations.'], ok: true,
+      recommendedBump: 'none',
+      stats: { ...sampleResult.stats, entrypointsCompared: 0, exportsCompared: 0, majorCount: 0, minorCount: 0 },
+    });
+    expect(report).toContain('No exports were compared');
+    expect(report).not.toContain('No public API or manifest changes detected');
+  });
+
+  it('limits warning previews while retaining every warning in JSON', () => {
+    const warnings = Array.from({ length: 250 }, (_, i) => 'Skipped export #' + i);
+    const result = { ...sampleResult, warnings };
+    for (const format of [formatTerminal, formatMarkdown]) {
+      const output = format(result);
+      expect(output).toContain('Skipped export #0');
+      expect(output).not.toContain('Skipped export #249');
+      expect(output).toContain('--format json');
+    }
+    expect(JSON.parse(formatJson(result)).result.warnings).toEqual(warnings);
   });
 });

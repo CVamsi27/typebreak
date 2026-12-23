@@ -3,7 +3,9 @@ import { readFileSync } from 'node:fs';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkPackages } from '../core/check.js';
+import { Worker } from 'node:worker_threads';
+import type { checkPackages } from '../core/check.js';
+import type { CheckResult } from '../core/types.js';
 import { readPackageManifest } from '../core/manifest.js';
 import { resolvePackageSpec } from '../loader/resolve.js';
 import { formatJson, formatMarkdown, formatTerminal } from '../report/format.js';
@@ -15,7 +17,37 @@ function getVersion(): string {
   return pkg.version ?? '0.0.0';
 }
 
-function main(): number {
+type CheckArgs = Parameters<typeof checkPackages>;
+
+// Keep resolution and cleanup in the parent so a compiler heap failure cannot
+// strand temporary packages. Retry only that error, once, with less work.
+function runCompiler(args: CheckArgs): Promise<CheckResult> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL('./compiler-worker.js', import.meta.url), { workerData: args });
+    let result: CheckResult | undefined;
+    worker.once('message', (message: CheckResult) => { result = message; });
+    worker.once('error', reject);
+    worker.once('exit', code => {
+      if (code === 0 && result) resolve(result);
+      else reject(new Error(`Compiler worker exited without a result (code ${code}).`));
+    });
+  });
+}
+
+async function compare(args: CheckArgs): Promise<CheckResult> {
+  const start = Date.now();
+  try {
+    return await runCompiler(args);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ERR_WORKER_OUT_OF_MEMORY') throw error;
+    args[5] = 'memory-fallback';
+    const result = await runCompiler(args);
+    result.stats.durationMs = Date.now() - start;
+    return result;
+  }
+}
+
+async function main(): Promise<number> {
   const cwd = realpathSync(process.cwd());
   let cmd;
   try {
@@ -46,11 +78,11 @@ function main(): number {
     }
     baseline = resolvePackageSpec(baselineSpec, cwd);
 
-    const result = checkPackages(baseline.root, candidate.root, baseline.source, candidate.source, {
+    const result = await compare([baseline.root, candidate.root, baseline.source, candidate.source, {
       expect: cmd.expect,
       failOn: cmd.failOn,
       strictPeer: cmd.strictPeer,
-    });
+    }]);
 
     const output =
       cmd.format === 'json'
@@ -59,7 +91,10 @@ function main(): number {
           ? formatMarkdown(result)
           : formatTerminal(result);
     process.stdout.write(`${output}\n`);
-    return result.ok ? 0 : 1;
+    // A package typebreak could not inspect is an error, not a policy violation:
+    // exit 2 keeps "1" meaning "the comparison ran and found breaking changes".
+    const unreadable = (result.errors?.length ?? 0) > 0;
+    return result.incomplete || unreadable ? 2 : result.ok ? 0 : 1;
   } catch (err) {
     process.stderr.write(`Error: ${(err as Error).message}\n`);
     return 2;
@@ -69,4 +104,4 @@ function main(): number {
   }
 }
 
-process.exitCode = main();
+process.exitCode = await main();

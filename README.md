@@ -29,7 +29,19 @@ npx @veillelabs/typebreak check --expect minor --format markdown
 - `--fail-on <major|minor|mismatch>` — exit-code policy (default: `mismatch` when `--expect` is set or candidate version > baseline version, otherwise `major`)
 - `--strict-peer` — treat any tightened peer dependency constraint as `major` even for optional peers
 
-Exit codes: `0` pass, `1` policy violation, `2` usage or runtime error.
+The CLI exits with `0` for a pass, `1` for a policy violation and `2` for an incomplete check, a package typebreak could not inspect, a usage error or a runtime error.
+
+## Reading the results
+
+Check the export count and warnings before relying on a pass. A package whose declared declaration files are missing from disk cannot be compared: the report lists an `Errors` section naming the exact path typebreak expected and exits with code `2` instead of reporting a pass. A package that genuinely publishes no declaration files only produces a warning, because there is no public API to compare. Terminal and Markdown reports preview up to 20 warnings. Use `--format json` to retain every warning in `result.warnings`.
+
+When the compiler worker reaches its JavaScript heap limit, the CLI retries once with only manifest and top-level export checks. This report shows `INCOMPLETE`, sets `result.incomplete` to `true` and `result.ok` to `false`, and exits with code 2. The reported bump reflects only those findings. Retry with more memory before making a release decision.
+
+Type and value assignment examples use the npm alias `typebreak-baseline` for the older version. For example, install `npm install typebreak-baseline@npm:my-lib@1.2.0` alongside the candidate in a scratch project. Compile the example under the same TypeScript settings as your consumer. A cross-version assignment failure can affect applications using both versions even if a single-version upgrade compiles.
+
+For versioned export conditions such as `"types@>=5.5"`, Typebreak uses its installed TypeScript compiler to select declarations in package order. It tries the import path first and falls back to require if it finds no declaration. A single run checks one compiler version and one declaration per subpath.
+
+A re-export that changes from `export { Client }` to `export type { Client }` breaks consumers that instantiate the class. Typebreak checks the public alias as well as the underlying declaration, including dependencies referenced by `import("./model.js").Model` and `import M = require("./model.js")`.
 
 ## GitHub Actions
 

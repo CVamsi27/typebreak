@@ -1,7 +1,16 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import type { Dirent } from 'node:fs';
 import path from 'node:path';
+import ts from 'typescript';
 import { compareMin, isRangeTightened, parseMinVersion } from './semver.js';
-import type { ApiChange, EntrypointSpec, PackageManifest, PackageSnapshot } from './types.js';
+import type {
+  ApiChange,
+  DeclarationSurface,
+  EntrypointSpec,
+  MissingDeclaration,
+  PackageManifest,
+  PackageSnapshot,
+} from './types.js';
 
 const CONDITION_KEYS = new Set([
   'types',
@@ -40,8 +49,8 @@ export function buildPackageSnapshot(root: string): PackageSnapshot {
   const manifest = readPackageManifest(root);
   const name = typeof manifest.name === 'string' ? manifest.name : path.basename(root);
   const version = typeof manifest.version === 'string' ? manifest.version : '0.0.0';
-  const entrypoints = extractEntrypoints(root, manifest);
-  return { root, name, version, manifest, entrypoints };
+  const { entrypoints, surface } = resolveDeclarationSurface(root, manifest);
+  return { root, name, version, manifest, entrypoints, declaration: surface };
 }
 
 interface SubpathMapInfo {
@@ -51,8 +60,10 @@ interface SubpathMapInfo {
 
 interface SubpathEntry {
   subpath: string;
+  versionedTypes?: boolean;
+  versionedTypePaths: string[];
   conditions: Set<string>;
-  explicitTypes: string[];
+  explicitTypes: Array<{ path: string; condition: string }>;
   jsTargets: string[];
 }
 
@@ -122,10 +133,35 @@ export function parseExportsMap(manifest: PackageManifest): SubpathMapInfo {
   return { subpaths, wildcardPatterns };
 }
 
+/**
+ * The built JavaScript entrypoint of each exports subpath. Used to read the
+ * runtime values a package exports, which a declaration file alone cannot
+ * reveal for a widened constant.
+ */
+export function resolveJsEntrypoints(manifest: PackageManifest): Map<string, string> {
+  const { subpaths } = parseExportsMap(manifest);
+  const out = new Map<string, string>();
+  for (const entry of subpaths.values()) {
+    if (entry.subpath === './package.json') continue;
+    const target = entry.jsTargets.find(t => !/\.(json|css|scss|less|svg|png|wasm)$/i.test(t));
+    if (target) out.set(entry.subpath, toPosixRel(target));
+  }
+  if (!out.has('.')) {
+    const fallback =
+      typeof manifest.module === 'string'
+        ? manifest.module
+        : typeof manifest.main === 'string'
+          ? manifest.main
+          : undefined;
+    if (fallback) out.set('.', toPosixRel(fallback));
+  }
+  return out;
+}
+
 function getOrCreateSubpath(map: Map<string, SubpathEntry>, subpath: string): SubpathEntry {
   let entry = map.get(subpath);
   if (!entry) {
-    entry = { subpath, conditions: new Set(), explicitTypes: [], jsTargets: [] };
+    entry = { subpath, conditions: new Set(), explicitTypes: [], versionedTypePaths: [], jsTargets: [] };
     map.set(subpath, entry);
   }
   return entry;
@@ -138,6 +174,12 @@ function collectConditionTree(
 ): void {
   for (const [key, value] of Object.entries(obj)) {
     if (value === null || value === undefined) continue;
+    if (key.startsWith('types@')) {
+      entry.versionedTypes = true;
+      entry.versionedTypePaths.push(String(value));
+      entry.conditions.add('types');
+      continue;
+    }
     const nextConditions = [...activeConditions, key];
     if (TRACKED_EXPORT_CONDITIONS.has(key)) {
       entry.conditions.add(key);
@@ -145,7 +187,7 @@ function collectConditionTree(
     if (typeof value === 'string') {
       if (key === 'types' || isDeclarationPath(value)) {
         entry.conditions.add('types');
-        entry.explicitTypes.push(value);
+        entry.explicitTypes.push({ path: value, condition: key });
       } else {
         entry.jsTargets.push(value);
       }
@@ -157,7 +199,7 @@ function collectConditionTree(
         if (typeof item === 'string') {
           if (key === 'types' || isDeclarationPath(item)) {
             entry.conditions.add('types');
-            entry.explicitTypes.push(item);
+            entry.explicitTypes.push({ path: item, condition: key });
           } else {
             entry.jsTargets.push(item);
           }
@@ -171,10 +213,44 @@ function collectConditionTree(
   }
 }
 
-export function extractEntrypoints(root: string, manifest: PackageManifest): EntrypointSpec[] {
+// Let the installed compiler interpret types@ ranges and condition order. Mount
+// only this package so an unresolved import cannot fall through to a local install.
+function resolveVersionedTypes(root: string, manifest: PackageManifest, subpath: string): string | undefined {
+  const prefix = '/node_modules/pkg/';
+  const host: ts.ModuleResolutionHost = {
+    fileExists(file) {
+      return file === prefix + 'package.json' ||
+        (file.startsWith(prefix) && Boolean(resolveExistingFile(root, file.slice(prefix.length))));
+    },
+    readFile: file => file === prefix + 'package.json' ? JSON.stringify(manifest) : undefined,
+  };
+  for (const mode of [ts.ModuleKind.ESNext, ts.ModuleKind.CommonJS] as const) {
+    const { resolvedModule } = ts.resolveModuleName(
+      'pkg' + subpath.slice(1), '/consumer.ts', { moduleResolution: ts.ModuleResolutionKind.NodeNext },
+      host, undefined, undefined, mode,
+    );
+    const file = resolvedModule?.resolvedFileName;
+    if (file?.startsWith(prefix) && isDeclarationPath(file)) return file.slice(prefix.length);
+  }
+  return undefined;
+}
+
+export interface DeclarationResolution {
+  entrypoints: EntrypointSpec[];
+  surface: DeclarationSurface;
+}
+
+/**
+ * Resolve a package's declaration entrypoints and, crucially, report *why* a
+ * package exposes none. A package whose declared declaration files are absent
+ * from disk is not the same as a package that genuinely has no public API:
+ * the first cannot be inspected, the second has nothing to compare.
+ */
+export function resolveDeclarationSurface(root: string, manifest: PackageManifest): DeclarationResolution {
   const { subpaths } = parseExportsMap(manifest);
   const results: EntrypointSpec[] = [];
   const seen = new Set<string>();
+  const unresolved: string[] = [];
 
   const pushUnique = (subpath: string, conditions: string[], relPath: string): void => {
     const normalized = toPosixRel(relPath);
@@ -187,9 +263,21 @@ export function extractEntrypoints(root: string, manifest: PackageManifest): Ent
   for (const entry of subpaths.values()) {
     // Skip non-code entries like ./package.json or CSS files
     if (entry.subpath === './package.json') continue;
+    if (entry.versionedTypes) {
+      const selected = resolveVersionedTypes(root, manifest, entry.subpath);
+      if (selected) {
+        pushUnique(entry.subpath, [...entry.conditions], selected);
+      } else {
+        // The installed compiler could not select a declaration for this
+        // subpath. An absent file is reported separately by
+        // collectMissingDeclarations.
+        unresolved.push(entry.subpath);
+      }
+      continue;
+    }
     let foundAny = false;
     for (const explicit of entry.explicitTypes) {
-      const resolved = resolveExistingFile(root, explicit);
+      const resolved = resolveExistingFile(root, explicit.path);
       if (resolved) {
         pushUnique(entry.subpath, [...entry.conditions], resolved);
         foundAny = true;
@@ -213,14 +301,122 @@ export function extractEntrypoints(root: string, manifest: PackageManifest): Ent
     }
   }
 
-  if (results.length === 0) {
+  if (results.length === 0 && ![...subpaths.values()].some(entry => entry.versionedTypes)) {
     const topTypes = resolveTopLevelTypes(root, manifest);
     if (topTypes) {
       results.push({ subpath: '.', conditions: ['default'], typesPath: toPosixRel(topTypes) });
     }
   }
 
-  return results.sort((a, b) => a.subpath.localeCompare(b.subpath) || a.typesPath.localeCompare(b.typesPath));
+  results.sort((a, b) => a.subpath.localeCompare(b.subpath) || a.typesPath.localeCompare(b.typesPath));
+
+  const missing = collectMissingDeclarations(root, manifest, subpaths);
+  const referenced = new Set<string>([
+    ...results.map(e => e.typesPath),
+    ...missing.map(m => m.path),
+  ]);
+  const unlinked = results.length === 0 ? collectUnlinkedDeclarations(root, referenced) : [];
+
+  const status: DeclarationSurface['status'] =
+    results.length > 0
+      ? 'resolved'
+      : missing.length > 0 || unresolved.length > 0 || unlinked.length > 0
+        ? 'missing'
+        : 'empty';
+
+  return { entrypoints: results, surface: { status, missing, unlinked, unresolved } };
+}
+
+export function extractEntrypoints(root: string, manifest: PackageManifest): EntrypointSpec[] {
+  return resolveDeclarationSurface(root, manifest).entrypoints;
+}
+
+/**
+ * Collect every declaration path the manifest points at, whether or not it
+ * exists on disk. The absent ones are the build output typebreak expected but
+ * could not read.
+ */
+function collectMissingDeclarations(
+  root: string,
+  manifest: PackageManifest,
+  subpaths: Map<string, SubpathEntry>,
+): MissingDeclaration[] {
+  const declaredIn = new Map<string, string[]>();
+  const order: string[] = [];
+
+  const record = (rel: string, label: string): void => {
+    const clean = toPosixRel(rel);
+    const labels = declaredIn.get(clean);
+    if (!labels) {
+      declaredIn.set(clean, [label]);
+      order.push(clean);
+      return;
+    }
+    if (!labels.includes(label)) labels.push(label);
+  };
+
+  if (typeof manifest.types === 'string') record(manifest.types, 'package.json "types"');
+  if (typeof manifest.typings === 'string') record(manifest.typings, 'package.json "typings"');
+
+  for (const entry of subpaths.values()) {
+    if (entry.subpath === './package.json') continue;
+    for (const explicit of entry.explicitTypes) {
+      const label =
+        explicit.condition === 'types'
+          ? `exports["${entry.subpath}"].types`
+          : `exports["${entry.subpath}"].${explicit.condition}`;
+      record(explicit.path, label);
+    }
+    for (const versioned of entry.versionedTypePaths) {
+      record(versioned, `exports["${entry.subpath}"].types@<range>`);
+    }
+  }
+
+  const out: MissingDeclaration[] = [];
+  for (const rel of order) {
+    if (resolveExistingFile(root, rel)) continue;
+    out.push({ path: rel, declaredIn: declaredIn.get(rel)!.join(', ') });
+  }
+  return out;
+}
+
+const MAX_SCAN_ENTRIES = 4000;
+const MAX_UNLINKED_REPORTED = 20;
+
+/**
+ * Declaration files the package ships that no manifest field points at. Their
+ * presence means the package has an API that the exports/types map fails to
+ * expose, which is a wiring problem rather than an empty API.
+ */
+function collectUnlinkedDeclarations(root: string, referenced: Set<string>): string[] {
+  const found: string[] = [];
+  const stack: string[] = [root];
+  let scanned = 0;
+
+  while (stack.length > 0 && scanned < MAX_SCAN_ENTRIES && found.length < MAX_UNLINKED_REPORTED) {
+    const dir = stack.pop()!;
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (scanned >= MAX_SCAN_ENTRIES || found.length >= MAX_UNLINKED_REPORTED) break;
+      scanned++;
+      if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+        continue;
+      }
+      if (!isDeclarationPath(entry.name)) continue;
+      const rel = toPosixRel(path.relative(root, full));
+      if (!referenced.has(rel)) found.push(rel);
+    }
+  }
+
+  return found.sort();
 }
 
 function resolveTopLevelTypes(root: string, manifest: PackageManifest): string | null {
