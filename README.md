@@ -29,11 +29,11 @@ npx @veillelabs/typebreak check --expect minor --format markdown
 - `--fail-on <major|minor|mismatch>` — exit-code policy (default: `mismatch` when `--expect` is set or candidate version > baseline version, otherwise `major`)
 - `--strict-peer` — treat any tightened peer dependency constraint as `major` even for optional peers
 
-The CLI exits with `0` for a pass, `1` for a policy violation and `2` for an incomplete check, usage error or runtime error.
+The CLI exits with `0` for a pass, `1` for a policy violation and `2` for an incomplete check, a package typebreak could not inspect, a usage error or a runtime error.
 
 ## Reading the results
 
-Check the export count and warnings before relying on a pass. A package without usable declarations can still pass the manifest checks. Terminal and Markdown reports preview up to 20 warnings. Use `--format json` to retain every warning in `result.warnings`.
+Check the export count and warnings before relying on a pass. A package whose declared declaration files are missing from disk cannot be compared: the report lists an `Errors` section naming the exact path typebreak expected and exits with code `2` instead of reporting a pass. A package that genuinely publishes no declaration files only produces a warning, because there is no public API to compare. Terminal and Markdown reports preview up to 20 warnings. Use `--format json` to retain every warning in `result.warnings`.
 
 When the compiler worker reaches its JavaScript heap limit, the CLI retries once with only manifest and top-level export checks. This report shows `INCOMPLETE`, sets `result.incomplete` to `true` and `result.ok` to `false`, and exits with code 2. The reported bump reflects only those findings. Retry with more memory before making a release decision.
 

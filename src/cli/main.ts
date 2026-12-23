@@ -91,7 +91,10 @@ async function main(): Promise<number> {
           ? formatMarkdown(result)
           : formatTerminal(result);
     process.stdout.write(`${output}\n`);
-    return result.incomplete ? 2 : result.ok ? 0 : 1;
+    // A package typebreak could not inspect is an error, not a policy violation:
+    // exit 2 keeps "1" meaning "the comparison ran and found breaking changes".
+    const unreadable = (result.errors?.length ?? 0) > 0;
+    return result.incomplete || unreadable ? 2 : result.ok ? 0 : 1;
   } catch (err) {
     process.stderr.write(`Error: ${(err as Error).message}\n`);
     return 2;

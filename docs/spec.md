@@ -15,6 +15,10 @@
 
 If the compiler worker reports `ERR_WORKER_OUT_OF_MEMORY`, the CLI makes one attempt in a new worker to compare manifests, top-level export names and runtime value removals. This skips structural checks and namespace traversal. A successful retry returns partial findings with `incomplete: true`, `ok: false` and exit code 2. Its duration includes both attempts. Other errors and failed retries remain runtime errors.
 
+### Uninspectable packages
+
+A package is inspectable when at least one declaration entrypoint resolves on disk. When a package declares declaration files that it does not ship — for example a candidate whose `dist/` output was never built — typebreak reports the exact package-relative path it expected, the absolute path it looked at, and the manifest field that declared it. The report carries these in `result.errors`, the terminal and Markdown reports render them in an `Errors` section, `ok` is `false` and the CLI exits with code 2: the check could not produce a verdict. This is distinct from a package that genuinely publishes no declaration files, which only produces a warning because there is no public API to compare.
+
 ## Soundness Rules
 
 ### Value Exports (Liskov Substitution)

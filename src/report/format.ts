@@ -21,6 +21,15 @@ export function formatTerminal(result: CheckResult): string {
     `Compared ${result.stats.entrypointsCompared} entrypoint(s), ${result.stats.exportsCompared} export(s) in ${result.stats.durationMs}ms`,
   );
 
+  const errors = result.errors ?? [];
+  if (errors.length > 0) {
+    lines.push('');
+    lines.push(`Errors (${errors.length}):`);
+    for (const e of errors) {
+      lines.push(`  - ${e}`);
+    }
+  }
+
   const majors = result.changes.filter((c) => c.severity === 'major');
   const minors = result.changes.filter((c) => c.severity === 'minor');
 
@@ -65,6 +74,15 @@ export function formatTerminal(result: CheckResult): string {
     }
   }
 
+  const metadata = result.versionMetadata ?? [];
+  if (metadata.length > 0) {
+    lines.push('');
+    lines.push(`Version metadata (${metadata.length}):`);
+    for (const m of metadata) {
+      lines.push(`  - ${m.symbol} ${m.baselineValue} → ${m.candidateValue} (version constant)`);
+    }
+  }
+
   return lines.join('\n');
 }
 
@@ -97,6 +115,16 @@ export function formatMarkdown(result: CheckResult): string {
   lines.push(`| Compatible additions | ${minors.length} |`);
   lines.push(`| Entrypoints / Exports | ${result.stats.entrypointsCompared} / ${result.stats.exportsCompared} |`);
 
+  const errors = result.errors ?? [];
+  if (errors.length > 0) {
+    lines.push('');
+    lines.push('### Errors');
+    lines.push('');
+    for (const e of errors) {
+      lines.push(`- ${e}`);
+    }
+  }
+
   if (result.stats.exportsCompared === 0) lines.push('', NO_EXPORTS);
 
   if (majors.length > 0) {
@@ -126,6 +154,16 @@ export function formatMarkdown(result: CheckResult): string {
     lines.push('');
     for (const w of warningPreview(result.warnings)) {
       lines.push(`- ${w}`);
+    }
+  }
+
+  const metadata = result.versionMetadata ?? [];
+  if (metadata.length > 0) {
+    lines.push('');
+    lines.push('### Version metadata');
+    lines.push('');
+    for (const m of metadata) {
+      lines.push(`- \`${m.symbol}\` ${m.baselineValue} → ${m.candidateValue} (version constant)`);
     }
   }
 

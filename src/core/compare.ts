@@ -7,7 +7,14 @@ import {
   type EnumMetadata,
 } from './normalize.js';
 import { BASE_ALIAS_PLACEHOLDER, type DiagnosticQuery, type DualProgram } from './program.js';
-import type { ApiChange, ChangeCategory, EntrypointSpec, SourceLocation } from './types.js';
+import { isPackageVersionConstant, type RuntimeValueMap } from './version-metadata.js';
+import type {
+  ApiChange,
+  ChangeCategory,
+  EntrypointSpec,
+  SourceLocation,
+  VersionMetadata,
+} from './types.js';
 
 interface PendingDiagnostic {
   query: DiagnosticQuery;
@@ -35,6 +42,19 @@ export interface CompareEntrypointsResult {
   warnings: string[];
   entrypointsCompared: number;
   exportsCompared: number;
+  versionMetadata: VersionMetadata[];
+}
+
+/**
+ * Everything needed to recognise a package's own version constant: the version
+ * each package declares, and the runtime values their built JavaScript
+ * exports.
+ */
+export interface VersionConstantContext {
+  baseVersion: string;
+  candVersion: string;
+  baseRuntime: RuntimeValueMap;
+  candRuntime: RuntimeValueMap;
 }
 
 export function compareEntrypoints(
@@ -42,9 +62,11 @@ export function compareEntrypoints(
   baseEntrypoints: EntrypointSpec[],
   candEntrypoints: EntrypointSpec[],
   exportsOnly = false,
+  versionConstants?: VersionConstantContext,
 ): CompareEntrypointsResult {
   const changes: ApiChange[] = [];
   const warnings: string[] = [];
+  const versionMetadata: VersionMetadata[] = [];
   const baseBySubpath = new Map<string, EntrypointSpec>();
   const candBySubpath = new Map<string, EntrypointSpec>();
 
@@ -163,6 +185,23 @@ export function compareEntrypoints(
       ) {
         continue;
       }
+
+      // A package's own version constant is release metadata, not API surface.
+      // When both sides carry their own version, the export is reported as
+      // version metadata instead of a breaking change.
+      const versionConstant = versionConstants
+        ? detectVersionConstant(subpath, exportName, rawBaseResolved, rawCandResolved, dual.checker, versionConstants)
+        : undefined;
+      if (versionConstant) {
+        versionMetadata.push({
+          subpath,
+          symbol: exportName,
+          baselineValue: versionConstant.baselineValue,
+          candidateValue: versionConstant.candidateValue,
+        });
+        continue;
+      }
+
       changedExportNames.push(exportName);
     }
 
@@ -281,7 +320,38 @@ export function compareEntrypoints(
   }
 
   if (activeStubbedDual) warnings.push(...activeStubbedDual.resolutionWarnings);
-  return { changes, warnings, entrypointsCompared, exportsCompared };
+  return { changes, warnings, entrypointsCompared, exportsCompared, versionMetadata };
+}
+
+/**
+ * Recognise a package's own version constant by value, never by name: the
+ * export's runtime value must be a valid semver string that equals the
+ * version its own package declares. Both packages must qualify; a constant
+ * that only looks version-like on one side stays an ordinary export.
+ */
+function detectVersionConstant(
+  subpath: string,
+  exportName: string,
+  baseSym: ts.Symbol,
+  candSym: ts.Symbol,
+  checker: ts.TypeChecker,
+  ctx: VersionConstantContext,
+): { baselineValue: string; candidateValue: string } | undefined {
+  const baseValue =
+    ctx.baseRuntime.get(subpath)?.get(exportName) ?? literalStringValue(checker, baseSym);
+  const candValue =
+    ctx.candRuntime.get(subpath)?.get(exportName) ?? literalStringValue(checker, candSym);
+  if (!isPackageVersionConstant(baseValue, ctx.baseVersion)) return undefined;
+  if (!isPackageVersionConstant(candValue, ctx.candVersion)) return undefined;
+  return { baselineValue: baseValue!.trim(), candidateValue: candValue!.trim() };
+}
+
+/** The literal value of a `const` whose type is a string literal type. */
+function literalStringValue(checker: ts.TypeChecker, sym: ts.Symbol): string | undefined {
+  const decl = sym.valueDeclaration ?? sym.declarations?.[0];
+  if (!decl) return undefined;
+  const type = checker.getTypeOfSymbolAtLocation(sym, decl);
+  return type.isStringLiteral() ? type.value : undefined;
 }
 
 function buildComparisonProof(
