@@ -52,6 +52,12 @@ function main(): number {
       strictPeer: cmd.strictPeer,
     });
 
+    if (cmd.requireComparison && result.stats.entrypointsCompared === 0) {
+      throw new Error(
+        'No declaration entrypoints were compared. Check the builds and declaration entrypoints in both packages.',
+      );
+    }
+
     const output =
       cmd.format === 'json'
         ? formatJson(result)

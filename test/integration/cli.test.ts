@@ -141,3 +141,22 @@ export class Box { private value = 1; get(): number { return this.value; } }`,
     expect(tgzRun.stdout).toContain('Status: FAIL');
   });
 });
+
+it('can require at least one compared declaration entrypoint in CI', () => {
+  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'typebreak-empty-')));
+  temps.push(root);
+  const dirs = ['base', 'next'].map(name => path.join(root, name));
+  for (const dir of dirs) {
+    mkdirSync(dir);
+    writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'demo', version: '1.0.0' }));
+  }
+  const run = (...flags: string[]) => spawnSync(process.execPath,
+    [cliBin, 'check', dirs[1]!, '--baseline', dirs[0]!, '--format=json', ...flags], { encoding: 'utf8' });
+  expect(run().status).toBe(0);
+  const empty = run('--require-comparison');
+  expect(empty.status).toBe(2);
+  expect(empty.stdout).toBe('');
+  expect(empty.stderr).toContain('No declaration entrypoints were compared');
+  for (const dir of dirs) writeFileSync(path.join(dir, 'index.d.ts'), 'export declare const n: number;');
+  expect(run('--require-comparison').status).toBe(0);
+});
