@@ -27,6 +27,7 @@ npx @veillelabs/typebreak check --expect minor --format markdown
 - `--expect <none|patch|minor|major>` — fail if the required bump exceeds the expected bump (defaults to inferring from `baselineVersion → candidateVersion` when versions differ)
 - `--format <terminal|json|markdown>` — output format (default: `terminal`)
 - `--fail-on <major|minor|mismatch>` — exit-code policy (default: `mismatch` when `--expect` is set or candidate version > baseline version, otherwise `major`)
+- `--require-comparison` — in CI, exit 2 before printing a report if no declaration entrypoints were compared. Without this flag an empty run is allowed.
 - `--strict-peer` — treat any tightened peer dependency constraint as `major` even for optional peers
 
 Exit codes: `0` pass, `1` policy violation, `2` usage or runtime error.

@@ -11,6 +11,7 @@ export type ParsedCommand =
       format: OutputFormat;
       failOn?: FailOnPolicy;
       strictPeer: boolean;
+      requireComparison: boolean;
     };
 
 const VALID_BUMPS = new Set<BumpLevel>(['none', 'patch', 'minor', 'major']);
@@ -39,10 +40,15 @@ export function parseArgs(argv: readonly string[], cwd: string): ParsedCommand {
   let format: OutputFormat = 'terminal';
   let failOn: FailOnPolicy | undefined;
   let strictPeer = false;
+  let requireComparison = false;
 
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === '--help' || arg === '-h') return { kind: 'help' };
+    if (arg === '--require-comparison') {
+      requireComparison = true;
+      continue;
+    }
     if (arg === '--strict-peer') {
       strictPeer = true;
       continue;
@@ -114,7 +120,7 @@ export function parseArgs(argv: readonly string[], cwd: string): ParsedCommand {
     throw new Error(`Unexpected extra argument "${arg}".`);
   }
 
-  return { kind: 'check', candidateDir, baseline, expect, format, failOn, strictPeer };
+  return { kind: 'check', candidateDir, baseline, expect, format, failOn, strictPeer, requireComparison };
 }
 
 function requireValue(argv: readonly string[], index: number, flag: string): string {
@@ -140,6 +146,7 @@ export function formatHelp(): string {
     '  --expect <level>          Expected SemVer bump: none | patch | minor | major',
     '  --format, -f <fmt>        Output format: terminal | json | markdown (default: terminal)',
     '  --fail-on <policy>        Failure policy: major | minor | mismatch',
+    '  --require-comparison      Exit 2 if no declaration entrypoints were compared',
     '  --strict-peer             Treat tightened optional peerDependencies as major',
     '',
     'Exit codes: 0 pass, 1 policy violation, 2 usage/runtime error',
